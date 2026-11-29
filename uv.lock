@@ -1094,6 +1094,8 @@ source = { virtual = "." }
 dependencies = [
     { name = "anisette" },
     { name = "findmy" },
+    { name = "httpx" },
+    { name = "macos-adi-emulator" },
 ]
 
 [package.dev-dependencies]
@@ -1113,6 +1115,8 @@ dev = [
 requires-dist = [
     { name = "anisette", specifier = "==1.2.4" },
     { name = "findmy", specifier = "==0.10.2" },
+    { name = "httpx", specifier = "==0.28.1" },
+    { name = "macos-adi-emulator", url = "https://github.com/sacca97/os-findmy-e/archive/d4d2a832baf47d1cf43d989879950ac2aec45f47.zip", subdirectory = "macOS-ADI-emulator" },
 ]
 
 [package.metadata.requires-dev]
@@ -1364,6 +1368,22 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/e8/82/ea88e618f39d78ff3c15b71f01a0b1a6c6ac2034ce5c6428ae41b1c30ea5/lru_dict-1.4.1-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:85fc29363e2d3ba0a5f87b5e17f54b1078aea6d24c6dfc792725854b9d0f8d17", size = 35909, upload-time = "2025-11-02T10:01:54.356Z" },
     { url = "https://files.pythonhosted.org/packages/89/36/1dd91c602f623839cec24d6c77fa3fd1a8878bf2d716871197cd3bf084dc/lru_dict-1.4.1-cp314-cp314t-win32.whl", hash = "sha256:b3853518dfa50f28af0d6e2dcf8bb8b0a1687c5f4eb913c0b35b0da5c6d276ce", size = 13816, upload-time = "2025-11-02T10:01:55.417Z" },
     { url = "https://files.pythonhosted.org/packages/ce/a3/113410f7b2e61e9d6f13f1f17c584dbd08b5796e65d772ecd5b063fab3af/lru_dict-1.4.1-cp314-cp314t-win_amd64.whl", hash = "sha256:ff3af42922205620fdc920dcdf580c4c16b32c84a537a03b04b523e5c641a8a9", size = 15204, upload-time = "2025-11-02T10:01:56.06Z" },
+]
+
+[[package]]
+name = "macos-adi-emulator"
+version = "0.1.0"
+source = { url = "https://github.com/sacca97/os-findmy-e/archive/d4d2a832baf47d1cf43d989879950ac2aec45f47.zip", subdirectory = "macOS-ADI-emulator" }
+dependencies = [
+    { name = "certifi" },
+    { name = "unicorn" },
+]
+sdist = { hash = "sha256:427a76d56c5c180ca93b536ed958e6c0a869c110f587ad47d566adc90246b18f" }
+
+[package.metadata]
+requires-dist = [
+    { name = "certifi", specifier = ">=2025.1.31" },
+    { name = "unicorn", specifier = ">=2.1.4" },
 ]
 
 [[package]]

@@ -57,3 +57,21 @@ instead, so CI never silently loses tests.
 `pyproject.toml` defines targeted exceptions for `tests/**` (missing annotations on fixtures,
 private helpers, mocks typed as `Any`, literal test values). Test files therefore need no
 `# ruff: noqa` or `# pyright:` header lines.
+
+
+## Experimental macOS backend
+
+`test_experimental_macos.py` exercises binary rejection, device/daemon state and
+session-token restoration, GSA identity and 2FA handling, provisioning rejection,
+and secret redaction. `test_macos_transport.py` uses a loopback HTTP server to
+check that GSA connections close between requests while ordinary requests retain
+pooling. The config-flow tests cover selecting the backend and retaining it on
+reauthentication. No test needs an Apple executable or provisions a real device.
+
+On the Windows development environment used for this change, the locked
+`regex==2024.11.6` and `MarkupSafe==3.0.2` had no usable Python 3.14 wheels and
+required unavailable C++ build tools. Local test installation used
+`regex==2026.11.25` and `MarkupSafe==3.0.4`; the committed lockfile keeps its
+original versions. CI on Linux should continue using the locked environment.
+Live Apple acceptance and emulation of the actual supported executable remain
+separate deployment checks; see [the setup guide](../docs/EXPERIMENTAL_MACOS.md).

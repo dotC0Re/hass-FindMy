@@ -59,6 +59,12 @@ from .anisette_libs import (
     AnisetteLibsUnavailableError,
     async_ensure_anisette_libs,
 )
+from .experimental_macos import (
+    MacOSAppleAccount,
+    MacOSBackendError,
+    async_ensure_binary,
+    uses_macos,
+)
 from .worker import WorkerNotRunningError
 
 if TYPE_CHECKING:
@@ -159,6 +165,11 @@ async def async_local_anisette_libs(hass: HomeAssistant, account_data: object) -
     none or to repair a damaged one, and that failed, so that Home Assistant tries the setup
     again later.
     """
+    if uses_macos(account_data):
+        try:
+            return await async_ensure_binary(hass)
+        except MacOSBackendError as err:
+            raise ConfigEntryError(str(err)) from err
     if not _uses_local_anisette(account_data):
         return None
     try:
@@ -268,7 +279,8 @@ class AccountRuntime:
         def restore() -> AsyncAppleAccount:
             # A second copy, so that `stored` stays what the entry held whatever the library
             # does with the mapping it was restored from.
-            return AsyncAppleAccount.from_json(
+            account_class = MacOSAppleAccount if uses_macos(stored) else AsyncAppleAccount
+            return account_class.from_json(
                 copy.deepcopy(stored), anisette_libs_path=anisette_libs_path
             )
 

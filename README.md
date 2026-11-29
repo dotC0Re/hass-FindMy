@@ -75,7 +75,8 @@ locked. Please open an issue with Apple's answer instead.
 Since October 2026 Apple turns away sign-ins of the FindMy.py library for many accounts, whatever
 Anisette provider is used ("This action cannot be completed at this time."). The library's
 authors are working on it; see [FindMy.py #278](https://github.com/malmeloo/FindMy.py/issues/278).
-Until a fixed library is released, signing in is not expected to work. Local Bluetooth tracking
+The default Android backend remains affected. The experimental macOS option below
+provides an alternative that still needs live verification. Local Bluetooth tracking
 does not need an account and is not affected.
 
 ## Integrated Anisette provider
@@ -86,6 +87,14 @@ the server of the `anisette` package. The bundle is downloaded once, kept as
 against a checksum of the libraries in it, recorded at that first download. A damaged file is
 repaired from a download that matches this checksum. If the check fails for good, the error names
 the file; deleting it accepts a newly downloaded bundle.
+
+## Experimental macOS Anisette backend
+
+An opt-in implementation of FindMy.py PR #279 is available. It preserves existing
+sessions and requires a separately supplied, checksum-verified Apple macOS binary.
+See [setup, session handling and rollback](docs/EXPERIMENTAL_MACOS.md) before enabling
+**Use experimental macOS Anisette backend** in the account's advanced options.
+This backend has not been verified against Apple by this fork.
 
 ## Debug logs
 

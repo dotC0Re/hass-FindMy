@@ -5,7 +5,12 @@ requires-python = ">=3.14.2,<3.15"
 # Must match `requirements` in custom_components/findmy/manifest.json (checked in CI).
 # anisette is a dependency of findmy, which allows any 1.x. It is pinned because the
 # integration reads the bundles this package writes, see anisette_libs.py.
-dependencies = ["findmy==0.10.2", "anisette==1.2.4"]
+dependencies = [
+    "findmy==0.10.2",
+    "anisette==1.2.4",
+    "httpx==0.28.1",
+    "macos-adi-emulator @ https://github.com/sacca97/os-findmy-e/archive/d4d2a832baf47d1cf43d989879950ac2aec45f47.zip#subdirectory=macOS-ADI-emulator",
+]
 
 [dependency-groups]
 dev = [
@@ -35,6 +40,7 @@ markers = [
 ]
 
 [tool.pyright]
+ignore = ["custom_components/findmy/_vendor"]
 reportMissingTypeStubs = false
 
 # Tests mirror the Ruff exceptions below: unannotated fixture parameters, mocks typed as Any,
@@ -56,6 +62,7 @@ reportUnusedCallResult = false
 reportUnusedParameter = false
 
 [tool.ruff]
+extend-exclude = ["custom_components/findmy/_vendor"]
 line-length = 100
 
 [tool.ruff.lint]
