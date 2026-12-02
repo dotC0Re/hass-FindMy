@@ -96,6 +96,7 @@ from .experimental_macos import (
     async_ensure_binary,
     uses_macos,
 )
+from .icloud_flow import CloudImportConfigFlow
 from .redaction import REDACTED as _REDACTED
 from .redaction import credentials_are_recognised
 from .redaction import describe_error as _describe
@@ -141,7 +142,7 @@ _ISSUE_TRACKER_URL = "https://github.com/malmeloo/FindMy.py/issues"
 # Flow input that must never reach a log: the account password, the private key
 # of a static tag (it grants location access forever, since static keys never
 # rotate), the one-time 2FA code and the upload id of a key file.
-_SECRET_FIELDS = frozenset({"password", "private_key", "code", "file"})
+_SECRET_FIELDS = frozenset({"password", "passcode", "private_key", "code", "file"})
 
 
 def _mask_email(email: str) -> str:
@@ -507,7 +508,7 @@ DATA_SCHEME_DEV_CHOOSE = vol.Schema(
     {
         "device_type": SelectSelector(
             SelectSelectorConfig(
-                options=["static", "rolling_derived", "rolling_pre_generated"],
+                options=["icloud", "static", "rolling_derived", "rolling_pre_generated"],
                 translation_key="device_type",
             ),
         ),
@@ -554,7 +555,7 @@ class MfaSubmitInput(TypedDict):
 
 
 class DeviceTypeInput(TypedDict):
-    device_type: Literal["static", "rolling_derived", "rolling_pre_generated"]
+    device_type: Literal["icloud", "static", "rolling_derived", "rolling_pre_generated"]
 
 
 class StaticDeviceInput(TypedDict):
@@ -741,7 +742,7 @@ async def _async_stop_worker(worker: FindMyWorker | None) -> None:
 
 
 @final
-class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+class InitialSetupConfigFlow(CloudImportConfigFlow, domain=DOMAIN):
     """Config flow for initial setup."""
 
     VERSION, MINOR_VERSION = CONFIG_FLOW_VERSION_MAJOR, CONFIG_FLOW_VERSION_MINOR
@@ -763,9 +764,9 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry_type: object = config_entry.data.get("type")
         return entry_type == "device_rolling_derived"
 
-    def __init__(self, *args, **kwargs) -> None:  # pyright: ignore[reportMissingParameterType]
+    def __init__(self) -> None:
         """Initialize."""
-        super().__init__(*args, **kwargs)
+        super().__init__()
 
         # The sign-in thread and the FindMy objects on it, created on the first
         # sign-in attempt and stopped when the flow ends.
@@ -877,6 +878,7 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         the event loop is never blocked.
         """
         self._removed = True
+        super().async_remove()
         worker = self._detach_worker()
         if worker is not None:
             _ = self.hass.async_create_task(
@@ -1369,6 +1371,8 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._log_step("dev_choose", info)
 
         dev_type = (info or {}).get("device_type", None)
+        if dev_type == "icloud":
+            return await self.async_step_cloud_login()
         if dev_type == "static":
             return self.async_show_form(
                 step_id="dev_static",

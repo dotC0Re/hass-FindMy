@@ -1,6 +1,4 @@
 {
-  "domain": "findmy",
-  "name": "FindMy",
   "codeowners": [
     "@dotC0Re"
   ],
@@ -10,17 +8,20 @@
     "file_upload"
   ],
   "documentation": "https://github.com/dotC0Re/hass-FindMy",
+  "domain": "findmy",
   "integration_type": "device",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/dotC0Re/hass-FindMy/issues",
   "loggers": [
     "findmy"
   ],
+  "name": "FindMy",
   "requirements": [
     "FindMy==0.10.2",
     "anisette==1.2.4",
     "httpx==0.28.1",
+    "protobuf>=5.28.1,<8",
     "macos-adi-emulator @ https://github.com/sacca97/os-findmy-e/archive/d4d2a832baf47d1cf43d989879950ac2aec45f47.zip#subdirectory=macOS-ADI-emulator"
   ],
-  "version": "2026.11.5"
+  "version": "2026.12.2"
 }
