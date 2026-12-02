@@ -76,7 +76,7 @@
           "allow_unverified_senders": "Compatibility: allow unidentified key-share senders"
         },
         "data_description": {
-          "allow_unverified_senders": "Off by default. Matches find-my-tracker's KEYCHAIN_ALLOW_UNVERIFIED_SENDERS option when normal recovery returns no keys. The sender's identity cannot be verified; recipient matching and ciphertext authentication still run. Known senders with invalid signatures are rejected. Applies only to this recovery attempt."
+          "allow_unverified_senders": "Off by default. Option when normal recovery returns no keys. The sender's identity cannot be verified; recipient matching and ciphertext authentication still run. Known senders with invalid signatures are rejected. Applies only to this recovery attempt."
         }
       },
       "cloud_tag": {
