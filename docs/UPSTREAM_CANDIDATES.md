@@ -17,7 +17,7 @@ distribute the Apple binary himself (malmeloo/FindMy.py#278).
 
 | # | What | Source | Notes |
 |---|---|---|---|
-| A1 | macOS ADI backend: Apple's macOS `adid` runs under Unicorn instead of the Android libraries, with a coherent Mac identity | malmeloo/FindMy.py#279 (`sacca97/FindMy.py@f2d24c8`), malmeloo/Anisette.py#6 (`627c9c6`, built on the unreleased Anisette v2), emulator `sacca97/os-findmy-e@d4d2a83`; packaged by `godric/Anisette.py@5cd3555` and `godric/hass-FindMy@4a4cb30`; adapted in this fork's open PR dotC0Re/hass-FindMy#2 | Needs the x86_64 slice of `adid` from macOS 26.7.1 (25G241), SHA-256 `4b6b320f…5dae1`; the macOS 27 one does not work. The binary cannot be shipped; do not use the third-party copies linked in the PRs. The emulator is GPL-2.0-only: not to be vendored, only a separate requirement. Anisette v2 stores its state as JSON, not the v1 tar blob, so existing accounts have to stay on v1 next to it. #279 refuses `libs_path` with the new API (`config_flow.py`, `anisette_libs.py`). Unicorn on ARM is unmeasured. Preferred path: wait for a release. |
+| A1 | macOS ADI backend: Apple's macOS `adid` runs under Unicorn instead of the Android libraries, with a coherent Mac identity | malmeloo/FindMy.py#279 (`sacca97/FindMy.py@f2d24c8`), malmeloo/Anisette.py#6 (`627c9c6`, built on the unreleased Anisette v2), emulator `sacca97/os-findmy-e@d4d2a83`; packaged by `godric/Anisette.py@5cd3555` and `godric/hass-FindMy@4a4cb30`; adapted in this fork's open PR dotC0Re/hass-FindMy#2 (split requested, see below) | Needs the x86_64 slice of `adid` from macOS 26.7.1 (25G241), SHA-256 `4b6b320f…5dae1`; the macOS 27 one does not work. The binary cannot be shipped; do not use the third-party copies linked in the PRs. The emulator is GPL-2.0-only: not to be vendored, only a separate requirement. Anisette v2 stores its state as JSON, not the v1 tar blob, so existing accounts have to stay on v1 next to it. #279 refuses `libs_path` with the new API (`config_flow.py`, `anisette_libs.py`). Unicorn on ARM is unmeasured. Preferred path: wait for a release. |
 | A2 | Send `X-Apple-I-MD-M` as an HTTP header on Grand Slam requests (some setups get HTTP 503 without it) | comment by borrowcheckmate on FindMy.py#279, 2026-11-29; in no branch | One line in `_gsa_request`; only with A1. |
 | A3 | No pooled connections to `gsa.apple.com` (Apple answers a pooled `complete` with 429) | #279, `malagoli/FindMy.py@ad81683`, PR dotC0Re#2 | Small; only useful once provisioning works. |
 | A4 | Treat `hsc=409` without `au` as a 2FA challenge; FindMy 0.10.2 otherwise skips 2FA and mobileme fails with status 1 | #279, `malagoli/FindMy.py@7210d7f`, wanderdev0 (formerly parawanderer) `0bb62c5` | Overrides a private method, or wait for the release. |
@@ -28,8 +28,15 @@ distribute the Apple binary himself (malmeloo/FindMy.py#278).
 
 PR dotC0Re/hass-FindMy#2 (+25k lines) bundles A1, A3, A4 with an iCloud Keychain import of about
 20k vendored lines from wanderdev0/FindMy.py, which includes escrow and keychain enrolment that
-write to the Apple account. That part should be reviewed separately or left out; upstream tracks
-the feature in malmeloo/FindMy.py#173.
+write to the Apple account. Reviewed on 2026-12-05: the macOS part is careful (opt-in, lazy
+emulator import, SHA-256 check of the binary, no migration of existing entries) and could be taken
+once its manifest is fixed: key order (hassfest), no `httpx==0.28.1` pin, `macos-adi-emulator`
+installed for every user, `protobuf` missing in `pyproject.toml`, and a link to a third-party copy
+of the binary in its docs. The iCloud import was declined for this PR: no tests for its flow, a
+device passcode entered in Home Assistant for an escrow recovery whose attempts Apple limits (the
+cap of three resets with every flow), an option that skips sender signature checks, and another
+emulated device on the remote path. The author was asked to split the PR; upstream tracks the
+import in malmeloo/FindMy.py#173.
 
 ## Other candidates
 
@@ -62,5 +69,5 @@ the feature in malmeloo/FindMy.py#173.
 
 Tests of all branches; Anisette v2 (#5) beyond its description; the emulator source; the ~130
 cloudkit/keychain commits of wanderdev0 (titles only); DoonNadie; Olafejs (PR text only); of PR
-dotC0Re#2 only the manifest, `_vendor/SOURCES.md`, `docs/EXPERIMENTAL_MACOS.md` and
-`experimental_macos.py`; WarpPL#81, mk-maddin and Naumsede only skimmed.
+dotC0Re#2 the integration code in full, of its ~20k vendored lines only the escrow recovery path,
+the imports and the logging, and its tests were not run (they need the emulator installed); WarpPL#81, mk-maddin and Naumsede only skimmed.
