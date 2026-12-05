@@ -19,7 +19,8 @@ its tests use synthetic keys and fake network services.
    a trusted server compatible with FindMy.py's remote provider. An existing account
    using the default Android provider is not automatically reused by this flow.
 4. Add a FindMy device and select **Import from iCloud without a Mac (experimental)**.
-   Follow the sign-in, 2FA, recovery-device and passcode forms, then choose a tag.
+   Follow the sign-in, 2FA and recovery-device forms. Read and acknowledge the
+   recovery-limit warning before entering a device passcode, then choose your tags.
 5. Add an Apple Account entry separately for Find My network location polling.
    Bluetooth tracking can operate without that account entry.
 
@@ -38,9 +39,42 @@ can help when alignment is missing.
 Apple may refuse the sign-in or key retrieval. Complete any account setup or
 terms acceptance using Apple's own interface; this importer never accepts terms
 automatically. Shared accessories and some device types may not be returned or
-decryptable. At most three passcode submissions are allowed per flow, with no
-automatic passcode retry. Apple's own recovery-attempt limit is independent of
-this session and is not reset by restarting the flow.
+decryptable. There is no automatic passcode retry.
+
+## Recovery-attempt history and Apple's limits
+
+Apple limits escrow recovery attempts. A recovery failure can be a protocol or
+compatibility problem even when the passcode is correct. Verify the selected
+device and passcode on that Apple device first; do not guess or repeatedly retry.
+Before showing the passcode field, the importer requires acknowledgement of this
+warning and displays the remaining **local** submission budget.
+
+This installation permits at most **three recovery submissions per Apple Account**,
+shared across all recovery devices and import flows. The history survives cancelling
+setup, removing trackers, signing in again and restarting Home Assistant. Successful,
+failed, timed-out and interrupted submissions all count. There is no automatic
+expiry or reset after success: Apple's reset rules are not known to this importer.
+Use bulk selection to import several accessories from a single recovery.
+
+This is a conservative local guard, **not Apple's remaining allowance**. Attempts
+made before this tracking was added, through other tools, or from other Home Assistant
+installations are unknown. Apple Account aliases are not linked automatically.
+Three locally available submissions do not establish that any further attempt is safe.
+
+The history is kept at `.storage/findmy.icloud_recovery_attempts`. It contains only
+hashed, normalized account identifiers and UTC timestamps, not email addresses,
+passcodes, authentication tokens or recovered keys. Hashes are pseudonymous: someone
+who knows the email can calculate its identifier. Each submission is atomically saved
+and flushed to disk **before** recovery is dispatched. Concurrent flows share one
+lock; cancellation while saving cannot undo a reservation. A cancelled operation can
+therefore consume a local submission even if it never reached Apple.
+
+Recovery is blocked once the local limit is reached, or if existing history cannot
+be read or a new attempt cannot be saved. Corrupt or unsupported history is preserved
+for repair, rather than reset. Keep this file in backups and restore current history
+alongside the integration. Deleting it, restoring an older backup or moving to a new
+installation can lose local history; none of those actions resets Apple's allowance.
+There is deliberately no reset button. Do not remove the history just to retry.
 
 ## Recovery succeeds but no keychain keys are returned
 
@@ -67,7 +101,7 @@ Logs report the failed operation and a fixed error reason, plus numeric counts
 for compatibility recovery. They never include the passcode, raw recovery
 responses, sender identifiers or recovered private keys. An empty recovery is
 not treated as proof of a wrong passcode; another submission still consumes a
-recovery attempt and remains subject to Apple's own limit.
+persistent local recovery attempt and remains subject to Apple's own limit.
 
 ## Stored data and cleanup
 

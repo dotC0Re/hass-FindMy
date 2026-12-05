@@ -25,6 +25,13 @@ from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
 from .experimental_macos import MACOS_TYPE, MacOSBackendError, async_ensure_binary
+from .recovery_attempts import (
+    MAX_RECOVERY_ATTEMPTS,
+    RecoveryHistoryError,
+    RecoveryLimitError,
+    async_recovery_attempts,
+    recovery_account_id,
+)
 from .redaction import credentials_are_recognised
 from .worker import FindMyWorker
 
@@ -46,6 +53,8 @@ CLOUD_ERROR_KEYS = frozenset(
         "cloud_no_recovery_devices",
         "cloud_passcode_rejected",
         "cloud_passcode_limit",
+        "cloud_recovery_history_unavailable",
+        "cloud_recovery_ack_required",
         "cloud_backend_required",
         "cloud_macos_unavailable",
         "cloud_no_keychain_keys",
@@ -120,6 +129,8 @@ class CloudImportConfigFlow(config_entries.ConfigFlow):
         self._cloud_index = 0
         self._cloud_devices: list[str] = []
         self._cloud_record_index = 0
+        self._cloud_recovery_account_id: str | None = None
+        self._cloud_recovery_acknowledged = False
         self._cloud_tags: list[FindMyAccessoryMapping] = []
         self._cloud_task: asyncio.Task | None = None
         self._cloud_result: config_entries.ConfigFlowResult | None = None
@@ -254,6 +265,8 @@ class CloudImportConfigFlow(config_entries.ConfigFlow):
         if info is None:
             return self.async_show_form(step_id="cloud_login", data_schema=_LOGIN_SCHEMA)
         email = info["email"].strip()
+        self._cloud_recovery_account_id = recovery_account_id(email)
+        self._cloud_recovery_acknowledged = False
         saved = self._cloud_existing_identity(email)
         url = info.get("anisette_url", "").strip()
         use_saved_macos = not url and saved is not None and saved["anisette"]["type"] == MACOS_TYPE
@@ -413,10 +426,47 @@ class CloudImportConfigFlow(config_entries.ConfigFlow):
     ) -> config_entries.ConfigFlowResult:
         if info is not None and info.get("device", "") in map(str, range(len(self._cloud_devices))):
             self._cloud_record_index = int(info["device"])
-            return await self.async_step_cloud_passcode()
+            self._cloud_recovery_acknowledged = False
+            return await self.async_step_cloud_recovery_warning()
         return self.async_show_form(
             step_id="cloud_device",
             data_schema=_choice_schema("device", self._cloud_devices),
+        )
+
+    async def _cloud_attempt_count(self, *, reserve: bool = False) -> int:
+        if self._cloud_recovery_account_id is None or self._cloud_removed or self.hass.is_stopping:
+            key = "cloud_recovery_history_unavailable"
+            raise CloudImportError(key)
+        try:
+            return await async_recovery_attempts(
+                self.hass, self._cloud_recovery_account_id, reserve=reserve
+            )
+        except RecoveryLimitError:
+            key = "cloud_passcode_limit"
+            raise CloudImportError(key) from None
+        except RecoveryHistoryError:
+            key = "cloud_recovery_history_unavailable"
+            raise CloudImportError(key) from None
+
+    async def async_step_cloud_recovery_warning(
+        self, info: dict[str, bool] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        try:
+            attempts = await self._cloud_attempt_count()
+        except CloudImportError as error:
+            return await self._cloud_failure(error)
+        if info is not None and info.get("acknowledge") is True:
+            self._cloud_recovery_acknowledged = True
+            return await self.async_step_cloud_passcode()
+        return self.async_show_form(
+            step_id="cloud_recovery_warning",
+            data_schema=vol.Schema({vol.Required("acknowledge", default=False): bool}),
+            errors={"base": "cloud_recovery_ack_required"} if info is not None else {},
+            description_placeholders={
+                "attempts": str(attempts),
+                "remaining": str(MAX_RECOVERY_ATTEMPTS - attempts),
+                "limit": str(MAX_RECOVERY_ATTEMPTS),
+            },
         )
 
     async def async_step_cloud_passcode(
@@ -427,10 +477,16 @@ class CloudImportConfigFlow(config_entries.ConfigFlow):
             return await self._cloud_begin(self._async_cloud_passcode(info))
         return await self._async_cloud_passcode(None)
 
-    async def _async_cloud_passcode(
+    async def _async_cloud_passcode(  # noqa: PLR0911 - guard, recovery, and success forms
         self,
         info: PasscodeInput | None,
     ) -> config_entries.ConfigFlowResult:
+        if not self._cloud_recovery_acknowledged:
+            return await self.async_step_cloud_recovery_warning()
+        try:
+            attempts = await self._cloud_attempt_count(reserve=info is not None)
+        except CloudImportError as error:
+            return await self._cloud_failure(error)
         errors = {}
         if info is not None:
             try:
@@ -447,6 +503,8 @@ class CloudImportConfigFlow(config_entries.ConfigFlow):
                 }:
                     errors["base"] = str(error)
                     _LOGGER.warning("iCloud key recovery: %s", str(error))
+                    if attempts >= MAX_RECOVERY_ATTEMPTS:
+                        return await self._cloud_failure(CloudImportError("cloud_passcode_limit"))
                 else:
                     return await self._cloud_failure(error)
             else:
@@ -461,7 +519,12 @@ class CloudImportConfigFlow(config_entries.ConfigFlow):
             step_id="cloud_passcode",
             data_schema=_PASSCODE_SCHEMA,
             errors=errors,
-            description_placeholders={"device": self._cloud_devices[self._cloud_record_index]},
+            description_placeholders={
+                "device": self._cloud_devices[self._cloud_record_index],
+                "attempts": str(attempts),
+                "remaining": str(MAX_RECOVERY_ATTEMPTS - attempts),
+                "limit": str(MAX_RECOVERY_ATTEMPTS),
+            },
         )
 
     async def async_step_cloud_tag(

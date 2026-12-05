@@ -71,6 +71,11 @@ handling and serialization into the installed FindMy library. It also checks tha
 the experimental fork and its protobuf descriptors are isolated from normal tracking.
 All network access is blocked; Apple sign-in and recovery use test doubles.
 
+`test_recovery_attempts.py` checks the persistent account-wide escrow limit,
+warning acknowledgement before passcode entry, history loading in a new Home
+Assistant instance, concurrent reservations, cancellation, and storage failures.
+Submissions are saved before any recovery call, and no outcome refunds an attempt.
+
 ## Experimental macOS backend tests
 
 `test_experimental_macos.py` exercises binary rejection, device/daemon state and

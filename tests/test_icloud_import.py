@@ -25,6 +25,7 @@ from custom_components.findmy._vendor.findmy_icloud.icloud import AsyncFindMyCli
 from custom_components.findmy._vendor.findmy_icloud.keychain.recovery import RecoveryError
 from custom_components.findmy.config_flow import InitialSetupConfigFlow
 from custom_components.findmy.icloud_flow import CloudImportError
+from custom_components.findmy.recovery_attempts import recovery_account_id
 
 from .conftest import make_config_entry
 from .offline import install_network_guard
@@ -43,6 +44,9 @@ def flow(hass):
     flow.hass = hass
     flow.context = {"source": "user"}
     flow.flow_id = "cloud-test"
+    # These direct passcode-step tests start after login and warning acknowledgement.
+    flow._cloud_recovery_account_id = recovery_account_id("person@example.com")
+    flow._cloud_recovery_acknowledged = True
 
     # Direct step tests drive the same progress -> progress_done -> next form
     # handshake that Home Assistant's flow manager normally drives.
@@ -624,5 +628,5 @@ def test_every_cloud_form_has_translation():
     strings = json.loads(
         (Path(__file__).parents[1] / "custom_components/findmy/translations/en.json").read_text(),
     )
-    for step in ("login", "factor", "code", "device", "passcode", "tag"):
+    for step in ("login", "factor", "code", "device", "recovery_warning", "passcode", "tag"):
         assert f"cloud_{step}" in strings["config"]["step"]

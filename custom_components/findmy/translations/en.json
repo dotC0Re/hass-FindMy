@@ -65,12 +65,17 @@
       },
       "cloud_device": {
         "title": "Choose an Apple device to unlock your keys",
-        "description": "Select an existing Apple device whose screen-lock passcode or login password you know. This reads its recovery record; it does not enrol a new keychain recovery record.",
+        "description": "Select an existing Apple device whose screen-lock passcode or login password you know. Apple limits escrow recovery attempts. Guessing passcodes or retrying failed recovery can exhaust its allowance. This reads an existing recovery record; it does not enrol a new one.",
         "data": {"device": "Apple device"}
+      },
+      "cloud_recovery_warning": {
+        "title": "Read before entering a device passcode",
+        "description": "Apple limits iCloud Keychain escrow recovery attempts. Repeated recovery attempts can exhaust the recovery allowance, and a failure can be caused by a protocol problem even when your passcode is correct. Verify the selected device and its passcode on that Apple device first. Do not guess or repeatedly retry.\n\nThis Home Assistant installation has recorded {attempts} submissions for this Apple Account and permits {remaining} more, up to a local total of {limit} across all devices, setup flows and restarts. This is not Apple's remaining allowance: earlier attempts, other tools and other installations are unknown. History does not reset automatically after waiting, a restart or a successful import. Attempts made before this tracking was added are unknown. Your passcode is used for recovery and is not saved.",
+        "data": {"acknowledge": "I understand the recovery limits and have verified this device's passcode"}
       },
       "cloud_passcode": {
         "title": "Unlock accessory keys",
-        "description": "Enter the screen-lock passcode or login password for {device}. It is used for this recovery attempt and is not saved. Make sure it belongs to this device: Apple limits recovery attempts.",
+        "description": "Enter the screen-lock passcode or login password for {device} only if you are certain it is correct. It is not saved. Apple limits escrow recovery attempts; a failure does not prove the passcode is wrong. Local submissions already recorded: {attempts}; remaining local submissions: {remaining} of {limit}. This does not measure Apple's remaining allowance. Every submission counts, including failed or interrupted recovery, across devices, setup flows and Home Assistant restarts.",
         "data": {
           "passcode": "Device passcode or login password",
           "allow_unverified_senders": "Compatibility: allow unidentified key-share senders"
@@ -144,8 +149,10 @@
       "cloud_login_incomplete": "Apple did not complete the iCloud sign-in. Check your account on an Apple device.",
       "cloud_identity_server_changed": "This importer already has a saved identity for a different Anisette URL. Use the same URL to preserve that identity. See docs/ICLOUD_IMPORT.md before resetting it.",
       "cloud_no_recovery_devices": "Apple returned no usable recovery record. An existing Apple device with iCloud Keychain enabled and a known device passcode is required; the service may also be temporarily unavailable.",
-      "cloud_passcode_rejected": "Apple rejected the recovery attempt. Confirm the selected device and passcode before submitting again. This may also be a protocol failure. There are at most three attempts in this setup session; Apple's own limit may be lower.",
-      "cloud_passcode_limit": "This session's three recovery attempts have been used. Verify the device and passcode on your Apple device before starting another setup; Apple's limit persists beyond this session.",
+      "cloud_passcode_rejected": "The recovery attempt failed and was counted in the persistent local history. This may be a protocol failure; it does not prove the passcode is wrong. Verify the device and passcode on your Apple device before considering another attempt. Apple's remaining allowance is unknown and may already be exhausted.",
+      "cloud_passcode_limit": "This Apple Account has reached this installation's persistent limit of three recovery submissions across all devices and setup flows. Recovery is blocked. Restarting, waiting, signing in again or starting another setup does not reset this local limit. Do not delete the history to retry: that does not reset Apple's recovery allowance.",
+      "cloud_recovery_history_unavailable": "The recovery-attempt history could not be read or saved. Recovery has been blocked. Restore the history from a current backup or fix its storage access before trying again. Do not delete a damaged history to start over: Apple's recovery limits are independent of this installation.",
+      "cloud_recovery_ack_required": "Read the recovery warning and confirm that you understand the limits before continuing.",
       "invalid_auth": "Apple rejected the sign-in ({apple_message}). Check the e-mail address and the password. If both are right, do not keep trying: the reason is something else, and repeated attempts can get the account locked.",
       "2fa_unavailable": "No available 2FA methods found. Please try another account",
       "2fa_invalid": "Error while validating 2FA code. Please try again",
