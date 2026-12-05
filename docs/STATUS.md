@@ -3,7 +3,7 @@
 Where the refactoring stands. The finding IDs (S1, R1, …) come from the
 [code review](CODE_REVIEW.md) and the [refactoring strategy](REFACTORING_STRATEGY.md).
 
-Last updated: 2026-12-06, after taking over the experimental macOS backend from PR dotC0Re/hass-FindMy#2 (see "Experimental macOS backend").
+Last updated: 2026-12-06, after the review of the experimental macOS backend taken over from PR dotC0Re/hass-FindMy#2 (see "Experimental macOS backend").
 
 ## Done
 
@@ -90,6 +90,14 @@ first use, the tests replace it), and a failed install is forgotten so that the 
 installs again. Open: the emulator is GPL-2.0-only and is imported by this GPL-3.0 integration;
 whether its author would allow "or later" is not asked yet. Unicorn on HAOS/aarch64 is
 unverified.
+
+Reviewed on 2026-12-06 for security and reliability: [REVIEW_MACOS_BACKEND.md](REVIEW_MACOS_BACKEND.md).
+No high-severity finding; eight medium ones (E-1 to E-8), none fixed yet. The two that weigh
+most: the emulator runs inside the Home Assistant process on the worker all accounts share,
+without a time limit or crash isolation (E-2), and it is downloaded and built at run time
+without an integrity check, on Home Assistant OS and Container again after every Core update
+(E-1, E-4). Until E-2 is dealt with, the backend should not be switched on where a stalled
+fetch or a crash of Home Assistant matters.
 
 ## Open
 
