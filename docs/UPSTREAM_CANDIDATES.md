@@ -1,0 +1,73 @@
+# Upstream and fork candidates
+
+Code in malmeloo/hass-FindMy, malmeloo/FindMy.py, malmeloo/Anisette.py and their forks that this
+fork could adopt after a review. This is an inventory only: nothing listed here has been
+implemented, tested against Apple or reviewed line by line. A weekly check adds new findings;
+what we already fixed is in [STATUS.md](STATUS.md).
+
+Last checked: 2026-12-05. Upstream state then: `findmy` 0.10.2 and `anisette` 1.2.4 are the latest
+releases, upstream `main` of hass-FindMy is at `b2e6785` (2026-10-03), the merge base of this fork.
+
+## Sign-in (see STATUS.md, "Open")
+
+The only fix reported to work (several users, Home Assistant on x86_64 including HAOS, from
+2026-11-05) is the macOS ADI backend. On 2026-11-30 the maintainer wrote in
+malmeloo/hass-FindMy#82 that the problem is fixable and an update will follow; he does not want to
+distribute the Apple binary himself (malmeloo/FindMy.py#278).
+
+| # | What | Source | Notes |
+|---|---|---|---|
+| A1 | macOS ADI backend: Apple's macOS `adid` runs under Unicorn instead of the Android libraries, with a coherent Mac identity | malmeloo/FindMy.py#279 (`sacca97/FindMy.py@f2d24c8`), malmeloo/Anisette.py#6 (`627c9c6`, built on the unreleased Anisette v2), emulator `sacca97/os-findmy-e@d4d2a83`; packaged by `godric/Anisette.py@5cd3555` and `godric/hass-FindMy@4a4cb30`; adapted in this fork's open PR dotC0Re/hass-FindMy#2 (split requested, see below) | Needs the x86_64 slice of `adid` from macOS 26.7.1 (25G241), SHA-256 `4b6b320f…5dae1`; the macOS 27 one does not work. The binary cannot be shipped; do not use the third-party copies linked in the PRs. The emulator is GPL-2.0-only: not to be vendored, only a separate requirement. Anisette v2 stores its state as JSON, not the v1 tar blob, so existing accounts have to stay on v1 next to it. #279 refuses `libs_path` with the new API (`config_flow.py`, `anisette_libs.py`). Unicorn on ARM is unmeasured. Preferred path: wait for a release. |
+| A2 | Send `X-Apple-I-MD-M` as an HTTP header on Grand Slam requests (some setups get HTTP 503 without it) | comment by borrowcheckmate on FindMy.py#279, 2026-11-29; in no branch | One line in `_gsa_request`; only with A1. |
+| A3 | No pooled connections to `gsa.apple.com` (Apple answers a pooled `complete` with 429) | #279, `malagoli/FindMy.py@ad81683`, PR dotC0Re#2 | Small; only useful once provisioning works. |
+| A4 | Treat `hsc=409` without `au` as a 2FA challenge; FindMy 0.10.2 otherwise skips 2FA and mobileme fails with status 1 | #279, `malagoli/FindMy.py@7210d7f`, wanderdev0 (formerly parawanderer) `0bb62c5` | Overrides a private method, or wait for the release. |
+| A5 | Keep Apple's `ec` and the SRP step of a Grand Slam refusal, so the form can tell an identity refusal at `init` from a wrong password at `complete` | wanderdev0 `00fd962`, malagoli | Partly covered: `em` is shown, the `ec` of a provisioning failure too. |
+| A6 | Pass the identity headers of a remote Mac-based Anisette server through to Apple (LU, device id, serial, RINFO, client info) and sync uid/devid from them | `malagoli/FindMy.py@ad81683` (0.10.2.post3), integration side `Uckermark/hass-FindMy@21bacd7` | Would make the remote-URL path work without a local Apple binary; unconfirmed by others, and the server sees the identity. Needs subclassing private library parts or a git dependency. |
+| A7 | Recognise Apple refusals (5xx, 429, Retry-After) and make the HTTP timeout (5 s) configurable | wanderdev0 `3c2b492`, `bcb0787`, `23a9b8d` | Idea only. |
+| A8 | Import a signed-in FindMy.py `account.json` in the config flow | `GlintsCraft/hass-FindMy@7d8e0de` (branch `import-account-json`) | Lets a user sign in where it works and bring the session over, without registering another device. The file contains the password (strip it, S1) and must go through `redaction.py`. Whether a session made with a macOS identity keeps fetching with the released library is unverified. About 60 lines plus tests. |
+
+PR dotC0Re/hass-FindMy#2 (+25k lines) bundles A1, A3, A4 with an iCloud Keychain import of about
+20k vendored lines from wanderdev0/FindMy.py, which includes escrow and keychain enrolment that
+write to the Apple account. Reviewed on 2026-12-05: the macOS part is careful (opt-in, lazy
+emulator import, SHA-256 check of the binary, no migration of existing entries) and could be taken
+once its manifest is fixed: key order (hassfest), no `httpx==0.28.1` pin, `macos-adi-emulator`
+installed for every user, `protobuf` missing in `pyproject.toml`, and a link to a third-party copy
+of the binary in its docs. The iCloud import was declined for this PR: no tests for its flow, a
+device passcode entered in Home Assistant for an escrow recovery whose attempts Apple limits (the
+cap of three resets with every flow), an option that skips sender signature checks, and another
+emulated device on the remote path. The author was asked to split the PR; upstream tracks the
+import in malmeloo/FindMy.py#173.
+
+## Other candidates
+
+| # | What | Source | Notes |
+|---|---|---|---|
+| N1 | A report under a secondary key aligns to the highest of up to ~192 indices, so the alignment ratchets up to two days ahead | malmeloo/FindMy.py#275 (`lonsdaleite:fix/secondary-key-alignment@e12be51`), related issue #273 | Our `SearchWindow.update_alignment` (`key_cache.py:1055`) keeps the highest index as well, so the fetch path has the same overshoot; review A-8 only covers the local side. Reimplement there (align to the lowest index of one report's range) or wait for the merge. Medium, plus tests. Relevant once an account fetches. |
+| N2 | README: restart after installing, and where to get device keys (OpenTagViewer, export-findmy, FindMy.py guide) | malmeloo/hass-FindMy#74 (`olliemaller@89079c3`) | Our "Setting up" section is still the old text. Adapt, do not copy (it names the upstream URL). Trivial. |
+| N3 | Switches to pause Apple fetches per account or per device; the coordinator keeps the last data | `GlintsCraft/hass-FindMy@dffe564` (branch `fetch-switches`) | Fits tags that only need local Bluetooth, saves fetch budget, pauses a broken account. New platform: touches the entity contract test, `budget.py` and the schedule. Medium. |
+| N4 | Defer the first fetch and the first key-candidate build until Home Assistant has started (`async_at_started`) | malmeloo/hass-FindMy#80 (`amiel-35@016f80a`), also in #81 | We start both during bootstrap (`coordinator.py:200`). Deferring only the fetch would keep local presence fast after a restart. Small. |
+| N5 | AirTag 2nd generation: match the key bits in the last payload byte instead of masking them; battery from the DULT status byte | malmeloo/FindMy.py#287 (`petrows@7626141`) | DULT and near-owner are already handled in `local_bluetooth.py`. The first cuts false prefix matches by four; the second is uncertain by the author's own account. Ideas only. |
+
+## Already covered here
+
+- Key caching, limited key search, paced derivation: hass-FindMy#69, mk-maddin, WarpPL#81 (ours: `key_cache.py`, R20, R21, M4/G6, checkpoints). FindMy.py#285 and #262 likewise.
+- Re-authentication on the owning entry, fetch errors as `UpdateFailed`, skipping signed-out accounts, battery from local data: hass-FindMy#66, bachjessen, Naumsede (R1, R2, H2, K-6/A-10).
+- "Next fetch" with several accounts (#64, R16); interval after removing an account (#77, R3); `delete_devices` rolling filter (#76, S3/R15); 2FA step and re-authentication checks (#75, R6/R7); `battery_level` (#73, M7).
+- `OverflowError` from malformed payloads (declan-ruediger `e7d29e1`, `local_bluetooth.py`).
+- Apple's answer in the sign-in error, missing `searchPartyToken` as an auth error (malagoli; STATUS "Done", R22).
+- Not storing the password (DoonNadie; S1).
+
+## Not adopted
+
+- Matcher watchdog that rebuilds candidates after 30 minutes of unmatched advertisements (declan-ruediger `aec05ef`): fires on any Apple device nearby; H1, A-6 and A-8 cover the gaps it targets.
+- Per-accessory key search window option (WarpPL#81 `cc0d8af`): configuration without a clear need next to R21 and the 90-day local reach.
+- Manifests pinning git commits or wheel URLs (godric, Uckermark, malagoli): belong to A1/A6, not adoptable as they are.
+- Hardware security key 2FA (Olafejs, FindMy.py#267): needs a WebAuthn front end a config flow does not have.
+- `yushizhuo/Anisette.py`: only adds a binary archive.
+
+## Read only partly
+
+Tests of all branches; Anisette v2 (#5) beyond its description; the emulator source; the ~130
+cloudkit/keychain commits of wanderdev0 (titles only); DoonNadie; Olafejs (PR text only); of PR
+dotC0Re#2 the integration code in full, of its ~20k vendored lines only the escrow recovery path,
+the imports and the logging, and its tests were not run (they need the emulator installed); WarpPL#81, mk-maddin and Naumsede only skimmed.
