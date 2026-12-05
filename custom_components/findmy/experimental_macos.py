@@ -58,11 +58,35 @@ type _JsonDestination = str | Path | io.TextIOBase | None
 
 
 class MacOSBackendError(HomeAssistantError):
-    """The experimental backend cannot be used safely."""
+    """The experimental backend cannot be used safely.
+
+    The subclasses tell the causes apart that need different words and different handling
+    (review findings E-3 and E-8). Raised as this class itself: a failure after Apple was
+    contacted, such as a refused provisioning.
+    """
 
 
 class MacOSRequirementsError(MacOSBackendError):
-    """The optional emulator could not be installed."""
+    """The optional emulator could not be installed. Trying again later may work."""
+
+
+class MacOSBinaryError(MacOSBackendError):
+    """Apple's ADI binary is missing or is not the supported one. Nothing was sent to Apple."""
+
+
+class MacOSEmulatorError(MacOSBackendError):
+    """The emulator is missing, cannot be imported or did not start.
+
+    Nothing was sent to Apple, and trying again does not help until the installation changes.
+    """
+
+
+class MacOSStateError(MacOSBackendError):
+    """The saved state of the emulated device is missing or damaged.
+
+    Nothing was sent to Apple. The entry has to be removed and the account added again, which
+    registers a new emulated device.
+    """
 
 
 def uses_macos(account_data: object) -> bool:
