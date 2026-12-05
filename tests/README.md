@@ -31,6 +31,10 @@ themselves when needed.
 
 - `homeassistant==2026.9.3` is only in the dev group. At runtime Home Assistant brings itself.
   The minimum version in `hacs.json` is exactly this version.
+- `macos-adi-emulator` is in the dev group for offline backend tests. At runtime
+  Home Assistant installs it only for experimental accounts, after binary validation.
+  Keep its source revision in sync with `MACOS_REQUIREMENT` in `experimental_macos.py`.
+  `httpx` is supplied by Home Assistant and follows its constraints.
 - At runtime Home Assistant enforces the versions from `package_constraints.txt`, but does not
   list them in its package metadata. They are therefore mirrored as
   `[tool.uv] constraint-dependencies` in `pyproject.toml`. After updating `homeassistant`:

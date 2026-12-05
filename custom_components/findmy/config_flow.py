@@ -93,6 +93,7 @@ from .experimental_macos import (
     MacOSAnisetteProvider,
     MacOSAppleAccount,
     MacOSBackendError,
+    MacOSRequirementsError,
     async_ensure_binary,
     uses_macos,
 )
@@ -1065,6 +1066,9 @@ class InitialSetupConfigFlow(CloudImportConfigFlow, domain=DOMAIN):
         if experimental_macos:
             try:
                 libs_path = await async_ensure_binary(self.hass)
+            except MacOSRequirementsError as err:
+                _LOGGER.warning("%s", err)
+                return self._show_login_form({"base": "macos_requirements_unavailable"})
             except MacOSBackendError as err:
                 _LOGGER.warning("%s", err)
                 return self._show_login_form({"base": "macos_binary_invalid"})

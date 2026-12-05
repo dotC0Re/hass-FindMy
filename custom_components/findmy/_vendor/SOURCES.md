@@ -11,7 +11,8 @@ The installed `findmy==0.10.2` and `anisette==1.2.4` packages are unchanged.
 - `../experimental_macos.py`: account protocol changes adapted from
   [FindMy.py PR #279](https://github.com/malmeloo/FindMy.py/pull/279), commit
   `f2d24c86c3357f93cc19dd605fa9dc34d6d1b1c6` (MIT; `FindMy-LICENSE`).
-- The separately installed `macos-adi-emulator` dependency is pinned to
+- The optional `macos-adi-emulator` dependency, installed only for experimental
+  accounts after binary validation, is pinned to
   [sacca97/os-findmy-e](https://github.com/sacca97/os-findmy-e), commit
   `d4d2a832baf47d1cf43d989879950ac2aec45f47`, subdirectory `macOS-ADI-emulator`.
   Its metadata declares GPL-2.0-only; it is not copied into this directory.

@@ -23,9 +23,12 @@ from urllib.parse import urlsplit
 
 import aiohttp
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.requirements import RequirementsNotFound, async_process_requirements
 
 from findmy import AccountStateMapping, AsyncAppleAccount, LoginState, UnhandledProtocolError, util
 from findmy.reports.anisette import BaseAnisetteProvider
+
+from .const import DOMAIN
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -33,6 +36,10 @@ if TYPE_CHECKING:
     from findmy.util.http import _HttpRequestOptions
 
 MACOS_TYPE = "aniMacOSExperimental"
+MACOS_REQUIREMENT = (
+    "macos-adi-emulator @ https://github.com/sacca97/os-findmy-e/archive/"
+    "d4d2a832baf47d1cf43d989879950ac2aec45f47.zip#subdirectory=macOS-ADI-emulator"
+)
 BINARY_SHA256 = "4b6b320f08edcf5d65ed1141399b76a8d9323fee2045c577c5d2f30f35a5dae1"
 _MAX_BINARY_SIZE = 32 * 1024 * 1024
 _2FA_REQUIRED = 409
@@ -43,6 +50,10 @@ type _JsonDestination = str | Path | io.TextIOBase | None
 
 class MacOSBackendError(HomeAssistantError):
     """The experimental backend cannot be used safely."""
+
+
+class MacOSRequirementsError(MacOSBackendError):
+    """The optional emulator could not be installed."""
 
 
 def uses_macos(account_data: object) -> bool:
@@ -72,8 +83,22 @@ def validate_binary(path: Path) -> None:
 
 
 async def async_ensure_binary(hass: HomeAssistant) -> Path:
+    """Validate the user-supplied binary, then prepare the optional backend.
+
+    All experimental setup and restoration paths await this before opening a worker
+    account. Legacy and remote accounts never reach the dependency installer.
+    """
     path = binary_path(hass)
     await hass.async_add_executor_job(validate_binary, path)
+    if not hass.config.skip_pip:
+        try:
+            await async_process_requirements(hass, DOMAIN, [MACOS_REQUIREMENT], is_built_in=False)
+        except RequirementsNotFound as err:
+            msg = (
+                "Could not install the optional macOS ADI emulator; check GitHub/PyPI access "
+                "and the Home Assistant dependency installation log"
+            )
+            raise MacOSRequirementsError(msg) from err
     return path
 
 

@@ -161,6 +161,7 @@
       "anisette_libs_unavailable": "The libraries of the integrated Anisette provider could not be downloaded. Please check your network and try again, or use a remote Anisette server",
       "anisette_libs_changed": "The stored Anisette library bundle does not match the checksum recorded when it was downloaded, and a new download does not match it either, so nothing was replaced and the bundle is not used. To accept the newly downloaded bundle, delete the file {anisette_libs_path} and try again",
       "macos_remote_conflict": "Choose either the experimental macOS backend or a remote Anisette URL.",
+      "macos_requirements_unavailable": "The optional macOS ADI emulator could not be installed. Check GitHub/PyPI access and the Home Assistant dependency installation log, then restart Home Assistant before retrying. No sign-in was attempted.",
       "macos_binary_invalid": "The macOS ADI binary is missing, unreadable, or unsupported. Supply the supported CoreADI.x86_64 in .storage/findmy under your Home Assistant configuration directory. See docs/EXPERIMENTAL_MACOS.md; the warning log has details. No sign-in was attempted."
     },
     "progress": {

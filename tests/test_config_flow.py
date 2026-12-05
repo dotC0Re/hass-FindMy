@@ -1932,19 +1932,29 @@ def test_error_text_for_a_failed_provisioning_has_its_placeholder():
     assert "{apple_message}" in strings["config"]["error"]["anisette_failed"]
 
 
-async def test_experimental_missing_binary_stops_before_account_creation(
-    hass, accounts, monkeypatch
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (MacOSBackendError("missing test binary"), "macos_binary_invalid"),
+        (
+            config_flow.MacOSRequirementsError("emulator install failed"),
+            "macos_requirements_unavailable",
+        ),
+    ],
+)
+async def test_experimental_preparation_failure_stops_before_account_creation(
+    hass, accounts, monkeypatch, error, expected
 ):
     created, _state = accounts
     monkeypatch.setattr(
         config_flow,
         "async_ensure_binary",
-        AsyncMock(side_effect=MacOSBackendError("missing test binary")),
+        AsyncMock(side_effect=error),
     )
     info = login_input()
     info["advanced_options"]["experimental_macos"] = True
     result = await make_flow(hass).async_step_acc_login(info)
-    assert result["errors"] == {"base": "macos_binary_invalid"}
+    assert result["errors"] == {"base": expected}
     assert not created
 
 

@@ -71,6 +71,54 @@ def test_binary_rejects_missing_wrong_and_large_files_before_emulation(tmp_path)
         mac.validate_binary(path)
 
 
+@pytest.mark.parametrize("provider", ["aniLocal", "aniRemote", mac.MACOS_TYPE])
+async def test_only_experimental_restore_installs_emulator(hass, monkeypatch, binary, provider):
+    hass.config.skip_pip = False
+    install = AsyncMock()
+    monkeypatch.setattr(mac, "async_process_requirements", install)
+    monkeypatch.setattr(mac, "binary_path", lambda _: binary)
+    monkeypatch.setattr(
+        account_module, "async_ensure_anisette_libs", AsyncMock(return_value=binary)
+    )
+
+    await account_module.async_local_anisette_libs(hass, {"anisette": {"type": provider}})
+
+    if provider == mac.MACOS_TYPE:
+        install.assert_awaited_once_with(hass, "findmy", [mac.MACOS_REQUIREMENT], is_built_in=False)
+    else:
+        install.assert_not_called()
+
+
+async def test_missing_binary_does_not_install_emulator(hass, monkeypatch):
+    hass.config.skip_pip = False
+    install = AsyncMock()
+    monkeypatch.setattr(mac, "async_process_requirements", install)
+    with pytest.raises(mac.MacOSBackendError, match="Place the supported"):
+        await mac.async_ensure_binary(hass)
+    install.assert_not_called()
+
+
+async def test_emulator_install_failure_prevents_account_restore(hass, monkeypatch, binary):
+    hass.config.skip_pip = False
+    monkeypatch.setattr(mac, "binary_path", lambda _: binary)
+    monkeypatch.setattr(
+        mac,
+        "async_process_requirements",
+        AsyncMock(side_effect=mac.RequirementsNotFound("findmy", [mac.MACOS_REQUIREMENT])),
+    )
+    with pytest.raises(ConfigEntryError, match="Could not install the optional"):
+        await account_module.async_local_anisette_libs(hass, {"anisette": {"type": mac.MACOS_TYPE}})
+
+
+async def test_experimental_backend_respects_skip_pip(hass, monkeypatch, binary):
+    hass.config.skip_pip = True
+    install = AsyncMock()
+    monkeypatch.setattr(mac, "async_process_requirements", install)
+    monkeypatch.setattr(mac, "binary_path", lambda _: binary)
+    assert await mac.async_ensure_binary(hass) == binary
+    install.assert_not_called()
+
+
 async def test_roundtrip_keeps_device_daemon_files_host_uuid_and_routing(binary, emulator):
     provider = mac.MacOSAnisetteProvider(binary)
     assert provider._session is not None

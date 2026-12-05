@@ -9,17 +9,17 @@ offline tests do not establish that Apple currently accepts a new sign-in.
 ## Install and supply the binary
 
 1. Install this version of the integration and restart Home Assistant. The manifest
-   keeps FindMy 0.10.2 and anisette 1.2.4 for existing accounts and installs the
-   separately pinned, pure-Python macOS emulator from its upstream source archive.
-   Installation needs access to GitHub and PyPI; no Git executable is required.
+   keeps FindMy 0.10.2 and anisette 1.2.4 for existing accounts. The separately
+   pinned macOS emulator is installed only when an experimental account is set up
+   or restored, after the supplied binary passes validation. Legacy and remote
+   accounts do not install it. Installation needs access to GitHub and PyPI;
+   no Git executable is required.
 2. Obtain the **x86_64 Mach-O executable** of Apple's macOS ADI daemon from a
    macOS installation/image you have access to. Upstream identifies the supported
    executable as the x86_64 slice of `/usr/libexec/adid` from macOS 26.7.1
    (25G241). The hash below is authoritative: a different version, a universal
    binary, an arm64 slice, an APK, or an Android `.so` archive will not work.
    The Apple executable is not included or downloaded by this integration.
-   An example file can be downloaded from https://sharebin.eu/files/CoreADI.x86_64, 
-   as shared in https://github.com/malmeloo/Anisette.py/pull/6
 3. On a Mac, if the source is a universal executable, inspect/extract it with:
 
    ```sh
@@ -90,6 +90,9 @@ Do not repeatedly retry an Apple rejection: new setup attempts create new device
   and exact SHA-256. No Apple request has been made for this failure.
 - **Backend and remote URL selected together:** clear the remote URL or disable
   the experimental option.
+- **Emulator installation failure:** check GitHub/PyPI access and the dependency
+  installation log. Restart Home Assistant before retrying; its dependency
+  manager remembers failed installs. No Apple sign-in has been attempted.
 - **Provisioning rejection:** the warning includes Apple's numeric status only.
   Stop retrying and report that code, integration version and host architecture.
 - **Initialization failure:** report the exception type, host and Python version.
