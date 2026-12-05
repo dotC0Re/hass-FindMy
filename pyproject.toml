@@ -1,6 +1,6 @@
 [project]
 name = "hass-findmy"
-version = "2026.11.5"
+version = "2026.12.1"
 requires-python = ">=3.14.2,<3.15"
 # Must match `requirements` in custom_components/findmy/manifest.json (checked in CI).
 # anisette is a dependency of findmy, which allows any 1.x. It is pinned because the
@@ -35,6 +35,7 @@ markers = [
 ]
 
 [tool.pyright]
+ignore = ["custom_components/findmy/_vendor"]
 reportMissingTypeStubs = false
 
 # Tests mirror the Ruff exceptions below: unannotated fixture parameters, mocks typed as Any,
@@ -56,6 +57,8 @@ reportUnusedCallResult = false
 reportUnusedParameter = false
 
 [tool.ruff]
+extend-exclude = ["custom_components/findmy/_vendor"]
+force-exclude = true
 line-length = 100
 
 [tool.ruff.lint]

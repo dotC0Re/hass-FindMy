@@ -17,10 +17,10 @@ distribute the Apple binary himself (malmeloo/FindMy.py#278).
 
 | # | What | Source | Notes |
 |---|---|---|---|
-| A1 | macOS ADI backend: Apple's macOS `adid` runs under Unicorn instead of the Android libraries, with a coherent Mac identity | malmeloo/FindMy.py#279 (`sacca97/FindMy.py@f2d24c8`), malmeloo/Anisette.py#6 (`627c9c6`, built on the unreleased Anisette v2), emulator `sacca97/os-findmy-e@d4d2a83`; packaged by `godric/Anisette.py@5cd3555` and `godric/hass-FindMy@4a4cb30`; adapted in this fork's open PR dotC0Re/hass-FindMy#2 (split requested, see below) | Needs the x86_64 slice of `adid` from macOS 26.7.1 (25G241), SHA-256 `4b6b320f…5dae1`; the macOS 27 one does not work. The binary cannot be shipped; do not use the third-party copies linked in the PRs. The emulator is GPL-2.0-only: not to be vendored, only a separate requirement. Anisette v2 stores its state as JSON, not the v1 tar blob, so existing accounts have to stay on v1 next to it. #279 refuses `libs_path` with the new API (`config_flow.py`, `anisette_libs.py`). Unicorn on ARM is unmeasured. Preferred path: wait for a release. |
+| A1 | macOS ADI backend: Apple's macOS `adid` runs under Unicorn instead of the Android libraries, with a coherent Mac identity | malmeloo/FindMy.py#279 (`sacca97/FindMy.py@f2d24c8`), malmeloo/Anisette.py#6 (`627c9c6`, built on the unreleased Anisette v2), emulator `sacca97/os-findmy-e@d4d2a83`; packaged by `godric/Anisette.py@5cd3555` and `godric/hass-FindMy@4a4cb30`; adapted in PR dotC0Re/hass-FindMy#2 and **taken over on 2026-12-06** (see below) | Needs the x86_64 slice of `adid` from macOS 26.7.1 (25G241), SHA-256 `4b6b320f…5dae1`; the macOS 27 one does not work. The binary cannot be shipped; do not use the third-party copies linked in the PRs. The emulator is GPL-2.0-only: not to be vendored, only a separate requirement. Anisette v2 stores its state as JSON, not the v1 tar blob, so existing accounts have to stay on v1 next to it. #279 refuses `libs_path` with the new API (`config_flow.py`, `anisette_libs.py`). Unicorn on ARM is unmeasured. Preferred path: wait for a release. |
 | A2 | Send `X-Apple-I-MD-M` as an HTTP header on Grand Slam requests (some setups get HTTP 503 without it) | comment by borrowcheckmate on FindMy.py#279, 2026-11-29; in no branch | One line in `_gsa_request`; only with A1. |
-| A3 | No pooled connections to `gsa.apple.com` (Apple answers a pooled `complete` with 429) | #279, `malagoli/FindMy.py@ad81683`, PR dotC0Re#2 | Small; only useful once provisioning works. |
-| A4 | Treat `hsc=409` without `au` as a 2FA challenge; FindMy 0.10.2 otherwise skips 2FA and mobileme fails with status 1 | #279, `malagoli/FindMy.py@7210d7f`, wanderdev0 (formerly parawanderer) `0bb62c5` | Overrides a private method, or wait for the release. |
+| A3 | No pooled connections to `gsa.apple.com` (Apple answers a pooled `complete` with 429) | #279, `malagoli/FindMy.py@ad81683`, PR dotC0Re#2 | Taken over with A1 (separate GSA session that closes its connections). |
+| A4 | Treat `hsc=409` without `au` as a 2FA challenge; FindMy 0.10.2 otherwise skips 2FA and mobileme fails with status 1 | #279, `malagoli/FindMy.py@7210d7f`, wanderdev0 (formerly parawanderer) `0bb62c5` | Taken over with A1 for macOS accounts (override of `_gsa_request`); other accounts still skip 2FA here. |
 | A5 | Keep Apple's `ec` and the SRP step of a Grand Slam refusal, so the form can tell an identity refusal at `init` from a wrong password at `complete` | wanderdev0 `00fd962`, malagoli | Partly covered: `em` is shown, the `ec` of a provisioning failure too. |
 | A6 | Pass the identity headers of a remote Mac-based Anisette server through to Apple (LU, device id, serial, RINFO, client info) and sync uid/devid from them | `malagoli/FindMy.py@ad81683` (0.10.2.post3), integration side `Uckermark/hass-FindMy@21bacd7` | Would make the remote-URL path work without a local Apple binary; unconfirmed by others, and the server sees the identity. Needs subclassing private library parts or a git dependency. |
 | A7 | Recognise Apple refusals (5xx, 429, Retry-After) and make the HTTP timeout (5 s) configurable | wanderdev0 `3c2b492`, `bcb0787`, `23a9b8d` | Idea only. |
@@ -36,7 +36,10 @@ of the binary in its docs. The iCloud import was declined for this PR: no tests 
 device passcode entered in Home Assistant for an escrow recovery whose attempts Apple limits (the
 cap of three resets with every flow), an option that skips sender signature checks, and another
 emulated device on the remote path. The author was asked to split the PR; upstream tracks the
-import in malmeloo/FindMy.py#173.
+import in malmeloo/FindMy.py#173. The author then fixed the manifest points and made a failed
+emulator install retryable, but kept the import and added a persistent local cap of three
+recovery submissions per Apple account instead. On 2026-12-06 the macOS part (`06ac237`, the
+macOS parts of `9e94e1a` and `6e49072`) was taken over without the import; see STATUS.md.
 
 ## Other candidates
 

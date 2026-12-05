@@ -16,7 +16,11 @@
           "advanced_options": {
             "name": "Advanced options",
             "data": {
-              "anisette_url": "Remote Anisette URL (optional)"
+              "anisette_url": "Remote Anisette URL (optional)",
+              "experimental_macos": "Use experimental macOS Anisette backend"
+            },
+            "data_description": {
+              "experimental_macos": "Requires the supported CoreADI.x86_64 at /config/.storage/findmy/CoreADI.x86_64. Leave Remote Anisette URL empty. Switching backend creates a new emulated device. See the experimental macOS setup documentation."
             }
           }
         }
@@ -76,10 +80,12 @@
           "advanced_options": {
             "name": "Advanced options",
             "data": {
-              "anisette_url": "Remote Anisette URL (optional)"
+              "anisette_url": "Remote Anisette URL (optional)",
+              "experimental_macos": "Use experimental macOS Anisette backend"
             },
             "data_description": {
-              "anisette_url": "Filled in with the server this account uses. Clear the field to switch to the integrated Anisette provider."
+              "anisette_url": "Filled in with the server this account uses. Clear the field to switch to the integrated Anisette provider.",
+              "experimental_macos": "Requires the supported CoreADI.x86_64 at /config/.storage/findmy/CoreADI.x86_64. Leave Remote Anisette URL empty. Switching backend creates a new emulated device. See the experimental macOS setup documentation."
             }
           }
         }
@@ -99,7 +105,10 @@
       "find_my_token_missing": "Apple did not return the token needed for Find My. This is a known problem since Apple changed its sign-in in October 2026; please check the FindMy.py issue tracker for updates: {issue_tracker_url}",
       "anisette_failed": "The integrated Anisette provider could not prepare the sign-in ({apple_message}). It registers an emulated device with Apple first, and that did not work. Do not keep trying: every attempt registers another device. The log has the same text as a warning.",
       "anisette_libs_unavailable": "The libraries of the integrated Anisette provider could not be downloaded. Please check your network and try again, or use a remote Anisette server",
-      "anisette_libs_changed": "The stored Anisette library bundle does not match the checksum recorded when it was downloaded, and a new download does not match it either, so nothing was replaced and the bundle is not used. To accept the newly downloaded bundle, delete the file {anisette_libs_path} and try again"
+      "anisette_libs_changed": "The stored Anisette library bundle does not match the checksum recorded when it was downloaded, and a new download does not match it either, so nothing was replaced and the bundle is not used. To accept the newly downloaded bundle, delete the file {anisette_libs_path} and try again",
+      "macos_remote_conflict": "Choose either the experimental macOS backend or a remote Anisette URL.",
+      "macos_requirements_unavailable": "The optional macOS ADI emulator could not be installed. Check GitHub/PyPI access and the Home Assistant dependency installation log, then try again. No sign-in was attempted.",
+      "macos_binary_invalid": "The macOS ADI binary is missing, unreadable, or unsupported. Supply the supported CoreADI.x86_64 in .storage/findmy under your Home Assistant configuration directory. See docs/EXPERIMENTAL_MACOS.md; the warning log has details. No sign-in was attempted."
     },
     "abort": {
       "unknown_error": "An unexpected error occurred. Please try again later.",

@@ -31,6 +31,10 @@ themselves when needed.
 
 - `homeassistant==2026.9.3` is only in the dev group. At runtime Home Assistant brings itself.
   The minimum version in `hacs.json` is exactly this version.
+- `macos-adi-emulator` (GPL-2.0-only, see `_vendor/SOURCES.md`) is not a dependency here, not
+  even in the dev group: the vendored backend imports it on first use and the tests replace it.
+  At runtime Home Assistant installs it only for experimental accounts. `httpx`, which the
+  vendored provisioning session uses, comes with Home Assistant.
 - At runtime Home Assistant enforces the versions from `package_constraints.txt`, but does not
   list them in its package metadata. They are therefore mirrored as
   `[tool.uv] constraint-dependencies` in `pyproject.toml`. After updating `homeassistant`:
@@ -57,3 +61,15 @@ instead, so CI never silently loses tests.
 `pyproject.toml` defines targeted exceptions for `tests/**` (missing annotations on fixtures,
 private helpers, mocks typed as `Any`, literal test values). Test files therefore need no
 `# ruff: noqa` or `# pyright:` header lines.
+
+
+## Experimental macOS backend
+
+`test_experimental_macos.py` exercises binary rejection, device/daemon state and
+session-token restoration, GSA identity and 2FA handling, provisioning rejection,
+and secret redaction. `test_macos_transport.py` uses a loopback HTTP server to
+check that GSA connections close between requests while ordinary requests retain
+pooling. The config-flow tests cover selecting the backend and retaining it on
+reauthentication. No test needs an Apple executable, the emulator, or provisions a real device.
+Live Apple acceptance and emulation of the actual supported executable remain
+separate deployment checks; see [the setup guide](../docs/EXPERIMENTAL_MACOS.md).

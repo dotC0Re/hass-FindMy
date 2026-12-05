@@ -3,7 +3,7 @@
 Where the refactoring stands. The finding IDs (S1, R1, …) come from the
 [code review](CODE_REVIEW.md) and the [refactoring strategy](REFACTORING_STRATEGY.md).
 
-Last updated: 2026-12-05, after checking upstream and its forks for news about the failing sign-in and for code to adopt (see "Open" and [UPSTREAM_CANDIDATES.md](UPSTREAM_CANDIDATES.md)).
+Last updated: 2026-12-06, after taking over the experimental macOS backend from PR dotC0Re/hass-FindMy#2 (see "Experimental macOS backend").
 
 ## Done
 
@@ -72,6 +72,25 @@ Last updated: 2026-12-05, after checking upstream and its forks for news about t
 | S5 | Realignment refreshes are debounced and only run when the alignment really moved. The README warns that presence is not a security feature. | No plausibility check for alignments taken from Bluetooth, on purpose: the check proposed in the review (reject an index behind what the clock expects) would lock out exactly the accessory whose battery was empty for a while, which the local path has to find again. A replayed advertisement can therefore still fake presence and delay the network location by its age. |
 | S7 | E-mail addresses are masked in the config flow logs. | The FindMy library logs the user name at info level; device names still contain name and e-mail. |
 
+## Experimental macOS backend
+
+An opt-in macOS Anisette backend adapts FindMy.py PR #279 without upgrading the
+released FindMy/Anisette packages used by existing sessions. It uses a private
+MIT-licensed Anisette subset and a commit-pinned macOS emulator dependency, checks
+a separately supplied Apple executable before use, and stores a distinct provider
+marker with the macOS device state. Legacy and remote account entries are not
+migrated. See [setup and rollback](EXPERIMENTAL_MACOS.md). Live sign-in and report
+fetching have not been verified by this fork.
+
+Taken over on 2026-12-06 from PR dotC0Re/hass-FindMy#2 (myTselection), without its iCloud
+Keychain import. Changed here: the emulator is installed only if the pinned archive is not
+installed yet (Home Assistant never treats a URL requirement as installed, so it would otherwise
+need GitHub at every start), it is no development dependency (the vendored code imports it on
+first use, the tests replace it), and a failed install is forgotten so that the next attempt
+installs again. Open: the emulator is GPL-2.0-only and is imported by this GPL-3.0 integration;
+whether its author would allow "or later" is not asked yet. Unicorn on HAOS/aarch64 is
+unverified.
+
 ## Open
 
 | Finding | Summary |
@@ -79,7 +98,7 @@ Last updated: 2026-12-05, after checking upstream and its forks for news about t
 | new, 2026-11-20/22 | **Signing in with an Apple account does not work on the one real system.** 2026-11-20 (version 2026.11.2, integrated Anisette, new entry): Apple rejected three attempts within four minutes at the first sign-in request, before the password is checked; what Apple answered was not logged then. 2026-11-22 (2026.11.4): one attempt failed earlier, while the `anisette` package registered the emulated device: Apple's answer to the request that finishes the provisioning had no `ptm` (`KeyError`), shown as "Unknown error"; the status of that answer was not visible (it is now). The same account had signed in with the original integration on 2026-11-18 and fetched reports with positions; the same credentials work on icloud.com. That makes five emulated devices registered for the account within five days. |
 | new, upstream | What upstream reports (read on 2026-11-20 and 2026-11-22, nothing verified against Apple): since about 2026-10-12 Apple rejects sign-ins of FindMy.py 0.10.2 at the first request with error -80045, "This action cannot be completed at this time.", with the integrated provider and with anisette-v3 servers alike (malmeloo/FindMy.py#278, malmeloo/hass-FindMy#65, Dadoum/anisette-v3-server#61). The stated cause: the `anisette` package emulates Apple's Android library while FindMy.py presents itself as a Mac, and Apple now checks that the two match; and the token for Find My is only issued to macOS or iOS identities. A fix (a macOS backend, malmeloo/Anisette.py#6 and malmeloo/FindMy.py#279) is open and unreleased; it needs a binary taken from macOS (one commenter reported on 2026-11-05 that sign-in, 2FA and a fetch worked with it in Home Assistant on Linux x86_64). The sign-in of 2026-11-18 does not fit these reports and is not explained. Until upstream releases a fix, signing in is not expected to work; the fork will then have to follow, including the bundle handling in `anisette_libs.py`. |
 | new, upstream, 2026-11-27 | The failure of 2026-11-22 is now reported by others (nothing verified against Apple). malmeloo/FindMy.py#286: since about 2026-11-20 a fresh local provisioning is rejected at `finishMachineProvisioning` with -29003 ("possible environment mismatch"), which `anisette` turns into `KeyError: 'ptm'`; the reporter says sessions provisioned earlier still fetch, and that a new sign-in through a remote Mac-based Anisette server fails at the first GSA request. malmeloo/hass-FindMy#79 shows the same `KeyError`. No release of `findmy` or `anisette` since the versions in use here. The fork malagoli/FindMy.py (2026-11-26) passes the identity headers of a remote Mac-based server through and says this fixes the remote case; it does not change the integrated provider, was only partly read and was not adopted. |
-| new, upstream, 2026-12-05 | More users report the same failure (malmeloo/hass-FindMy#82, this fork's issue #1). On 2026-11-30 the maintainer wrote that it is fixable and an update will follow; nothing is released yet. Several users report sign-in, 2FA and fetching working with the unreleased macOS ADI backend (FindMy.py#279, Anisette.py#6), packaged in godric/hass-FindMy and proposed for this fork in PR dotC0Re/hass-FindMy#2. Reviewed on 2026-12-05 and not merged: the author was asked to reduce it to the macOS backend (manifest key order, no `httpx` pin, the emulator for every install, a link to a third-party copy of the binary) and to leave out the iCloud Keychain import; CI has not run on it yet. It needs an Apple binary taken from macOS 26.7.1 and an emulator under GPL-2.0-only. What could be adopted from upstream and forks, for sign-in and otherwise, is listed in [UPSTREAM_CANDIDATES.md](UPSTREAM_CANDIDATES.md). |
+| new, upstream, 2026-12-05 | More users report the same failure (malmeloo/hass-FindMy#82, this fork's issue #1). On 2026-11-30 the maintainer wrote that it is fixable and an update will follow; nothing is released yet. Several users report sign-in, 2FA and fetching working with the unreleased macOS ADI backend (FindMy.py#279, Anisette.py#6), packaged in godric/hass-FindMy and proposed for this fork in PR dotC0Re/hass-FindMy#2. The author fixed the review points of 2026-12-05 for the macOS part but kept the iCloud Keychain import; the macOS part was taken over on 2026-12-06 (see "Experimental macOS backend"). It needs an Apple binary taken from macOS 26.7.1 and an emulator under GPL-2.0-only. What could be adopted from upstream and forks, for sign-in and otherwise, is listed in [UPSTREAM_CANDIDATES.md](UPSTREAM_CANDIDATES.md). |
 | R8, R9 | Device entries have no unique id; account devices are keyed by the local part of the e-mail address. |
 | R11 | Bluetooth is a hard dependency although local detection is optional. |
 | R18 (review G4) | The config entry is rewritten on every fetch that moves an alignment; estimated at 100 to 200 writes a day with four tags and an account. |

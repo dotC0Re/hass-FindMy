@@ -88,6 +88,15 @@ from .const import (
     DEFAULT_AWAY_TIMEOUT_MINUTES,
     DOMAIN,
 )
+from .experimental_macos import (
+    MACOS_TYPE,
+    MacOSAnisetteProvider,
+    MacOSAppleAccount,
+    MacOSBackendError,
+    MacOSRequirementsError,
+    async_ensure_binary,
+    uses_macos,
+)
 from .redaction import REDACTED as _REDACTED
 from .redaction import credentials_are_recognised
 from .redaction import describe_error as _describe
@@ -172,6 +181,7 @@ def _redact(user_input: Mapping[str, object] | None) -> dict[str, object] | None
 # Failures of FindMy calls that the user can fix or simply retry. Anything else is
 # a bug and should surface with a traceback.
 _FLOW_ERRORS = (
+    MacOSBackendError,
     InvalidCredentialsError,
     UnhandledProtocolError,
     aiohttp.ClientError,
@@ -324,6 +334,9 @@ def _error_key(  # noqa: PLR0911  # one return per kind of failure reads best as
     if _is_missing_find_my_token(err):
         _LOGGER.warning("Apple did not return the Find My token during %s", action)
         return "find_my_token_missing"
+    if isinstance(err, MacOSBackendError):
+        _LOGGER.warning("%s", err)
+        return "anisette_failed"
     anisette_failure = _anisette_failure(err)
     if anisette_failure is not None:
         _LOGGER.warning(
@@ -388,6 +401,8 @@ def _stored_anisette(account_data: object) -> dict[str, object] | None:
         return None
     anisette = cast("dict[str, object]", anisette)
     kind = anisette.get("type")
+    if kind == MACOS_TYPE:
+        return anisette
     if kind == _ANISETTE_LOCAL:
         # No provisioning state yet is a valid state: the provider provisions on first use.
         prov_data = anisette.get("prov_data")
@@ -411,7 +426,7 @@ def _stored_anisette_url(account_data: object) -> str | None:
 
 
 def _reusable_identity(
-    account_data: object, anisette_url: str | None
+    account_data: object, anisette_url: str | None, *, experimental_macos: bool = False
 ) -> AccountStateMapping | None:
     """Stored account state reduced to the identity a new sign-in presents to Apple.
 
@@ -426,15 +441,22 @@ def _reusable_identity(
     Nothing of the old session is taken over: no tokens, no account details, no password.
 
     Returns None if the stored data has no usable ids; the sign-in then starts with a new
-    identity, like the initial setup. Never raises, whatever the entry holds.
+    identity, like initial setup. Damaged macOS ids raise instead of replacing the machine.
     """
     ids = _get_key(account_data, "ids")
     uid, devid = _get_key(ids, "uid"), _get_key(ids, "devid")
     if not (isinstance(uid, str) and uid and isinstance(devid, str) and devid):
+        if experimental_macos and uses_macos(account_data):
+            msg = "The saved macOS identity has missing device ids"
+            raise MacOSBackendError(msg)
         return None
 
     stored = _stored_anisette(account_data)
-    requested = _ANISETTE_LOCAL if anisette_url is None else _ANISETTE_REMOTE
+    requested = (
+        MACOS_TYPE
+        if experimental_macos
+        else (_ANISETTE_LOCAL if anisette_url is None else _ANISETTE_REMOTE)
+    )
     if (
         stored is not None
         and stored.get("type") == requested
@@ -442,6 +464,9 @@ def _reusable_identity(
     ):
         # A copy: the data of a config entry is read-only and belongs to Home Assistant's loop.
         anisette = copy.deepcopy(stored)
+    elif experimental_macos:
+        # Switching backend deliberately creates a fresh machine, with no legacy state.
+        return None
     elif anisette_url is None:
         anisette = {"type": _ANISETTE_LOCAL, "prov_data": None}
     else:
@@ -466,6 +491,7 @@ DATA_SCHEMA_ACC_LOGIN = vol.Schema(
             vol.Schema(
                 {
                     vol.Optional("anisette_url"): str,
+                    vol.Optional("experimental_macos"): bool,
                 },
             ),
             {"collapsed": True},
@@ -511,7 +537,8 @@ DATA_SCHEME_DEV_ROLLING_PRE_GENERATED = vol.Schema(
 )
 
 
-class LoginFlowAdvancedOptions(TypedDict):
+class LoginFlowAdvancedOptions(TypedDict, total=False):
+    experimental_macos: bool
     anisette_url: str | None
 
 
@@ -591,8 +618,22 @@ class _LoginSession:
         anisette_url: str | None,
         identity: AccountStateMapping | None,
         libs_path: Path | None,
+        *,
+        experimental_macos: bool = False,
     ) -> AsyncAppleAccount:
         """Create a logged-out account, with the given identity if it can be restored."""
+        if experimental_macos:
+            if libs_path is None:
+                msg = "The experimental backend needs a validated macOS binary"
+                raise MacOSBackendError(msg)
+            if identity is not None:
+                # Never silently replace an unreadable macOS identity with a new device.
+                try:
+                    return MacOSAppleAccount.from_json(identity, anisette_libs_path=libs_path)
+                except _IDENTITY_ERRORS as err:
+                    msg = f"The saved macOS identity cannot be restored ({type(err).__name__})"
+                    raise MacOSBackendError(msg) from None
+            return MacOSAppleAccount(MacOSAnisetteProvider(libs_path))
         if identity is not None:
             try:
                 # A copy per attempt: the library keeps the nested dicts it is given, and a
@@ -613,7 +654,7 @@ class _LoginSession:
             anisette = RemoteAnisetteProvider(anisette_url)
         return AsyncAppleAccount(anisette=anisette)
 
-    async def async_login(
+    async def async_login(  # noqa: PLR0913  # explicit provider selection
         self,
         email: str,
         password: str,
@@ -621,6 +662,7 @@ class _LoginSession:
         *,
         identity: AccountStateMapping | None = None,
         libs_path: Path | None = None,
+        experimental_macos: bool = False,
     ) -> LoginState:
         """Sign in with a new account object.
 
@@ -631,7 +673,11 @@ class _LoginSession:
         # Each attempt needs a fresh account; closing the previous one first keeps
         # every wrong password from leaking a client session.
         await self.async_close()
-        self._account = self._create_account(anisette_url, identity, libs_path)
+        self._account = (
+            self._create_account(anisette_url, identity, libs_path, experimental_macos=True)
+            if experimental_macos
+            else self._create_account(anisette_url, identity, libs_path)
+        )
         # FindMy's login-state decorator hides the return type from the type checker.
         _ = cast("LoginState", await self._account.login(email, password))
         return self._account.login_state
@@ -729,6 +775,7 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._remove_shutdown_job: CALLBACK_TYPE | None = None
         # Set once Home Assistant removed the flow; no worker may be started after it.
         self._removed = False
+        self._experimental_macos: bool | None = None
 
         # Plain data copied out of the session's jobs. Home Assistant's side never
         # touches a FindMy object.
@@ -754,7 +801,9 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if isinstance(err, InvalidCredentialsError):
             self._rejection = _rejection_reason(err, self._login_email)
         else:
-            self._rejection = _anisette_failure(err)
+            self._rejection = (
+                str(err) if isinstance(err, MacOSBackendError) else _anisette_failure(err)
+            )
         return _error_key(err, action, remote_anisette=remote_anisette, email=self._login_email)
 
     def _error_placeholders(self) -> dict[str, str]:
@@ -927,7 +976,12 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if self.source != config_entries.SOURCE_REAUTH:
             return self.async_show_form(
                 step_id="acc_login",
-                data_schema=DATA_SCHEMA_ACC_LOGIN,
+                data_schema=self.add_suggested_values_to_schema(
+                    DATA_SCHEMA_ACC_LOGIN,
+                    {"advanced_options": {"experimental_macos": True}}
+                    if self._experimental_macos
+                    else {},
+                ),
                 errors=errors,
                 description_placeholders=placeholders,
             )
@@ -942,6 +996,18 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # move the account from its remote server to the integrated provider (finding
             # G7). Clearing the field is still how the user asks for exactly that.
             suggested["advanced_options"] = {"anisette_url": anisette_url}
+        selected_macos = (
+            uses_macos(self._reauth_account_data())
+            if self._experimental_macos is None
+            else self._experimental_macos
+        )
+        if selected_macos:
+            suggested["advanced_options"] = {"experimental_macos": True}
+        elif self._experimental_macos is False:
+            advanced_suggestions = cast(
+                "dict[str, object]", suggested.setdefault("advanced_options", {})
+            )
+            advanced_suggestions["experimental_macos"] = False
         return self.async_show_form(
             step_id="reauth_confirm",
             data_schema=self.add_suggested_values_to_schema(DATA_SCHEMA_ACC_LOGIN, suggested),
@@ -954,13 +1020,26 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         await self._async_close_account()
         return self._show_login_form({"base": error})
 
-    async def _async_login(self, info: LoginFlowInput) -> config_entries.ConfigFlowResult:
+    async def _async_login(  # noqa: C901, PLR0911, PLR0912  # one error per provider preflight check
+        self, info: LoginFlowInput
+    ) -> config_entries.ConfigFlowResult:
         """Log in with the form input, then continue with 2FA or finish.
 
         Shared by the initial setup and re-authentication. Failures the user can
         fix or retry are shown on the login form instead of aborting the flow.
         """
-        anisette_url = (info.get("advanced_options") or {}).get("anisette_url") or None
+        advanced = info.get("advanced_options") or {}
+        anisette_url = advanced.get("anisette_url") or None
+        default_macos = (
+            self._experimental_macos
+            if self._experimental_macos is not None
+            else self.source == config_entries.SOURCE_REAUTH
+            and uses_macos(self._reauth_account_data())
+        )
+        experimental_macos = advanced.get("experimental_macos", default_macos)
+        self._experimental_macos = experimental_macos
+        if experimental_macos and anisette_url:
+            return self._show_login_form({"base": "macos_remote_conflict"})
         _LOGGER.debug(
             "Logging into Apple account %s (anisette: %s)",
             _mask_email(info["email"]),
@@ -971,12 +1050,27 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         identity: AccountStateMapping | None = None
         if self.source == config_entries.SOURCE_REAUTH:
-            identity = _reusable_identity(self._reauth_account_data(), anisette_url)
+            try:
+                identity = _reusable_identity(
+                    self._reauth_account_data(), anisette_url, experimental_macos=experimental_macos
+                )
+            except MacOSBackendError as err:
+                error = self._error(err, "restore macOS identity")
+                return self._show_login_form({"base": error})
             if identity is None:
                 _LOGGER.info("The stored account data holds no device identity; %s", _NEW_DEVICE)
 
         libs_path: Path | None = None
-        if anisette_url is None:
+        if experimental_macos:
+            try:
+                libs_path = await async_ensure_binary(self.hass)
+            except MacOSRequirementsError as err:
+                _LOGGER.warning("%s", err)
+                return self._show_login_form({"base": "macos_requirements_unavailable"})
+            except MacOSBackendError as err:
+                _LOGGER.warning("%s", err)
+                return self._show_login_form({"base": "macos_binary_invalid"})
+        elif anisette_url is None:
             # The integrated provider must find its library bundle in place; otherwise it
             # downloads one itself, unchecked and without a time limit. Checked before every
             # attempt, on Home Assistant's side: it needs the HTTP session and the executor.
@@ -998,7 +1092,12 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         try:
             self._login_state = await self._async_run(
                 lambda session: session.async_login(
-                    email, password, anisette_url, identity=identity, libs_path=libs_path
+                    email,
+                    password,
+                    anisette_url,
+                    identity=identity,
+                    libs_path=libs_path,
+                    **({"experimental_macos": True} if experimental_macos else {}),
                 ),
                 _LOGIN_TIMEOUT,
             )
