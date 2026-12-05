@@ -53,6 +53,7 @@ from custom_components.findmy.anisette_libs import (
 )
 from custom_components.findmy.const import DOMAIN
 from custom_components.findmy.experimental_macos import MacOSBackendError
+from custom_components.findmy.icloud_flow import CLOUD_ERROR_KEYS
 
 from .offline import FakeDownload, install_network_guard, make_library_archive
 
@@ -1139,7 +1140,7 @@ def test_flow_error_keys_match_translations():
     aborts = set(_ABORT_KEY.findall(source))
 
     assert "invalid_auth" in errors, "the pattern must find the error keys"
-    assert errors == set(config["error"])
+    assert errors | CLOUD_ERROR_KEYS == set(config["error"])
     assert aborts <= set(config["abort"])
 
 

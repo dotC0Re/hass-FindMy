@@ -1,6 +1,6 @@
 [project]
 name = "hass-findmy"
-version = "2026.11.5"
+version = "2026.12.4"
 requires-python = ">=3.14.2,<3.15"
 # Must match `requirements` in custom_components/findmy/manifest.json (checked in CI).
 # anisette is a dependency of findmy, which allows any 1.x. It is pinned because the
@@ -9,6 +9,9 @@ dependencies = [
     "findmy==0.10.2",
     "anisette==1.2.4",
     "httpx==0.28.1",
+    # Generated with 5.28.1; allow HA's constrained runtime to follow Core updates.
+    # The dev constraint block below belongs only to the tested minimum HA release.
+    "protobuf>=5.28.1,<8",
     "macos-adi-emulator @ https://github.com/sacca97/os-findmy-e/archive/d4d2a832baf47d1cf43d989879950ac2aec45f47.zip#subdirectory=macOS-ADI-emulator",
 ]
 

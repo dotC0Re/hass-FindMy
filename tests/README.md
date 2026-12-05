@@ -59,7 +59,15 @@ private helpers, mocks typed as `Any`, literal test values). Test files therefor
 `# ruff: noqa` or `# pyright:` header lines.
 
 
-## Experimental macOS backend
+## Experimental iCloud accessory import
+
+`test_icloud_import.py` covers the Mac-free setup forms, progress and cancellation,
+identity reuse before sign-in, recovery attempt limits, duplicate detection, secret
+handling and serialization into the installed FindMy library. It also checks that
+the experimental fork and its protobuf descriptors are isolated from normal tracking.
+All network access is blocked; Apple sign-in and recovery use test doubles.
+
+## Experimental macOS backend tests
 
 `test_experimental_macos.py` exercises binary rejection, device/daemon state and
 session-token restoration, GSA identity and 2FA handling, provisioning rejection,
