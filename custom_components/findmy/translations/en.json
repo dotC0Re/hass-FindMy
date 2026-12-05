@@ -16,7 +16,11 @@
           "advanced_options": {
             "name": "Advanced options",
             "data": {
-              "anisette_url": "Remote Anisette URL (optional)"
+              "anisette_url": "Remote Anisette URL (optional)",
+              "experimental_macos": "Use experimental macOS Anisette backend"
+            },
+            "data_description": {
+              "experimental_macos": "Requires the supported CoreADI.x86_64 at /config/.storage/findmy/CoreADI.x86_64. Leave Remote Anisette URL empty. Switching backend creates a new emulated device. See the experimental macOS setup documentation."
             }
           }
         }
@@ -40,6 +44,50 @@
         "data": {
           "device_type": "Type of device to add"
         }
+      },
+      "cloud_login": {
+        "title": "Import an AirTag from iCloud (experimental)",
+        "description": "Retrieve keys for an accessory already paired to this Apple Account, without a Mac. Leave the Anisette URL blank to reuse the saved experimental macOS backend or remote server of the existing account with this email. Otherwise, supply a trusted server URL. The import needs a temporary sign-in and your existing Apple device's screen-lock passcode later. Your Apple password and device passcode are not saved. Adding the tracker does not add an account for network location updates.",
+        "data": {
+          "email": "Apple Account e-mail address",
+          "password": "Apple Account password",
+          "anisette_url": "Anisette server URL (optional; uses existing account when blank)"
+        }
+      },
+      "cloud_factor": {
+        "title": "Verify your Apple Account",
+        "description": "Choose where Apple should send the verification code.",
+        "data": {"factor": "Verification method"}
+      },
+      "cloud_code": {
+        "title": "Enter the verification code",
+        "data": {"code": "Verification code"}
+      },
+      "cloud_device": {
+        "title": "Choose an Apple device to unlock your keys",
+        "description": "Select an existing Apple device whose screen-lock passcode or login password you know. Apple limits escrow recovery attempts. Guessing passcodes or retrying failed recovery can exhaust its allowance. This reads an existing recovery record; it does not enrol a new one.",
+        "data": {"device": "Apple device"}
+      },
+      "cloud_recovery_warning": {
+        "title": "Read before entering a device passcode",
+        "description": "Apple limits iCloud Keychain escrow recovery attempts. Repeated recovery attempts can exhaust the recovery allowance, and a failure can be caused by a protocol problem even when your passcode is correct. Verify the selected device and its passcode on that Apple device first. Do not guess or repeatedly retry.\n\nThis Home Assistant installation has recorded {attempts} submissions for this Apple Account and permits {remaining} more, up to a local total of {limit} across all devices, setup flows and restarts. This is not Apple's remaining allowance: earlier attempts, other tools and other installations are unknown. History does not reset automatically after waiting, a restart or a successful import. Attempts made before this tracking was added are unknown. Your passcode is used for recovery and is not saved.",
+        "data": {"acknowledge": "I understand the recovery limits and have verified this device's passcode"}
+      },
+      "cloud_passcode": {
+        "title": "Unlock accessory keys",
+        "description": "Enter the screen-lock passcode or login password for {device} only if you are certain it is correct. It is not saved. Apple limits escrow recovery attempts; a failure does not prove the passcode is wrong. Local submissions already recorded: {attempts}; remaining local submissions: {remaining} of {limit}. This does not measure Apple's remaining allowance. Every submission counts, including failed or interrupted recovery, across devices, setup flows and Home Assistant restarts.",
+        "data": {
+          "passcode": "Device passcode or login password",
+          "allow_unverified_senders": "Compatibility: allow unidentified key-share senders"
+        },
+        "data_description": {
+          "allow_unverified_senders": "Off by default. Option when normal recovery returns no keys. The sender's identity cannot be verified; recipient matching and ciphertext authentication still run. Known senders with invalid signatures are rejected. Applies only to this recovery attempt."
+        }
+      },
+      "cloud_tag": {
+        "title": "Choose accessories to add",
+        "description": "Your accessory keys have been retrieved. Select one or more trackers to add from this sign-in. Devices already added are skipped. Bring a tracker near a Home Assistant Bluetooth adapter or proxy to help align its rolling keys if its first location update is slow.",
+        "data": {"tag": "Accessories"}
       },
       "dev_static": {
         "title": "Add a static-key device",
@@ -76,16 +124,35 @@
           "advanced_options": {
             "name": "Advanced options",
             "data": {
-              "anisette_url": "Remote Anisette URL (optional)"
+              "anisette_url": "Remote Anisette URL (optional)",
+              "experimental_macos": "Use experimental macOS Anisette backend"
             },
             "data_description": {
-              "anisette_url": "Filled in with the server this account uses. Clear the field to switch to the integrated Anisette provider."
+              "anisette_url": "Filled in with the server this account uses. Clear the field to switch to the integrated Anisette provider.",
+              "experimental_macos": "Requires the supported CoreADI.x86_64 at /config/.storage/findmy/CoreADI.x86_64. Leave Remote Anisette URL empty. Switching backend creates a new emulated device. See the experimental macOS setup documentation."
             }
           }
         }
       }
     },
     "error": {
+      "cloud_select_devices": "Select at least one accessory from the list.",
+      "cloud_bulk_import_failed": "Some selected trackers could not be added. Your retrieved keys are still available in this setup. Retry the selection; trackers already added will be skipped, with no additional Apple sign-in needed.",
+      "cloud_no_keychain_keys": "The recovery exchange completed but returned no usable Find My keychain keys. This is not a rejected passcode. Choose another recovery device, or explicitly enable the compatibility option below if your account needs support for unidentified key-share senders. Nothing has been imported.",
+      "cloud_keychain_setup_failed": "iCloud sign-in completed, but the keychain session could not be opened. No device passcode was submitted. The log identifies the failed import operation.",
+      "cloud_keychain_recovery_failed": "The keychain recovery response could not be used. This does not establish that the device passcode is wrong. No tracker was added; the log identifies the failed import operation.",
+      "cloud_accessory_decryption_failed": "Keychain keys were recovered, but the accessory client could not use them to fetch and decrypt devices. No tracker was added; the log identifies the failed import operation.",
+      "cloud_backend_required": "No supported saved Anisette backend was found for this email. Add an Apple Account with the experimental macOS backend first, use the same email, or supply a remote Anisette server URL.",
+      "cloud_macos_unavailable": "The saved experimental macOS backend could not be restored. Check that the supported CoreADI.x86_64 is still available and re-authenticate the existing Apple Account if its saved device identity or provisioning state is incomplete.",
+      "cloud_import_failed": "iCloud key retrieval failed. Apple may have refused the request, require account setup or terms acceptance, or returned an unsupported response. Check your account on an Apple device before retrying. No tracker was added.",
+      "cloud_invalid_auth": "Apple rejected this sign-in. Check the account and password before trying again.",
+      "cloud_login_incomplete": "Apple did not complete the iCloud sign-in. Check your account on an Apple device.",
+      "cloud_identity_server_changed": "This importer already has a saved identity for a different Anisette URL. Use the same URL to preserve that identity. See docs/ICLOUD_IMPORT.md before resetting it.",
+      "cloud_no_recovery_devices": "Apple returned no usable recovery record. An existing Apple device with iCloud Keychain enabled and a known device passcode is required; the service may also be temporarily unavailable.",
+      "cloud_passcode_rejected": "The recovery attempt failed and was counted in the persistent local history. This may be a protocol failure; it does not prove the passcode is wrong. Verify the device and passcode on your Apple device before considering another attempt. Apple's remaining allowance is unknown and may already be exhausted.",
+      "cloud_passcode_limit": "This Apple Account has reached this installation's persistent limit of three recovery submissions across all devices and setup flows. Recovery is blocked. Restarting, waiting, signing in again or starting another setup does not reset this local limit. Do not delete the history to retry: that does not reset Apple's recovery allowance.",
+      "cloud_recovery_history_unavailable": "The recovery-attempt history could not be read or saved. Recovery has been blocked. Restore the history from a current backup or fix its storage access before trying again. Do not delete a damaged history to start over: Apple's recovery limits are independent of this installation.",
+      "cloud_recovery_ack_required": "Read the recovery warning and confirm that you understand the limits before continuing.",
       "invalid_auth": "Apple rejected the sign-in ({apple_message}). Check the e-mail address and the password. If both are right, do not keep trying: the reason is something else, and repeated attempts can get the account locked.",
       "2fa_unavailable": "No available 2FA methods found. Please try another account",
       "2fa_invalid": "Error while validating 2FA code. Please try again",
@@ -99,9 +166,19 @@
       "find_my_token_missing": "Apple did not return the token needed for Find My. This is a known problem since Apple changed its sign-in in October 2026; please check the FindMy.py issue tracker for updates: {issue_tracker_url}",
       "anisette_failed": "The integrated Anisette provider could not prepare the sign-in ({apple_message}). It registers an emulated device with Apple first, and that did not work. Do not keep trying: every attempt registers another device. The log has the same text as a warning.",
       "anisette_libs_unavailable": "The libraries of the integrated Anisette provider could not be downloaded. Please check your network and try again, or use a remote Anisette server",
-      "anisette_libs_changed": "The stored Anisette library bundle does not match the checksum recorded when it was downloaded, and a new download does not match it either, so nothing was replaced and the bundle is not used. To accept the newly downloaded bundle, delete the file {anisette_libs_path} and try again"
+      "anisette_libs_changed": "The stored Anisette library bundle does not match the checksum recorded when it was downloaded, and a new download does not match it either, so nothing was replaced and the bundle is not used. To accept the newly downloaded bundle, delete the file {anisette_libs_path} and try again",
+      "macos_remote_conflict": "Choose either the experimental macOS backend or a remote Anisette URL.",
+      "macos_requirements_unavailable": "The optional macOS ADI emulator could not be installed. Check GitHub/PyPI access and the Home Assistant dependency installation log, then restart Home Assistant before retrying. No sign-in was attempted.",
+      "macos_binary_invalid": "The macOS ADI binary is missing, unreadable, or unsupported. Supply the supported CoreADI.x86_64 in .storage/findmy under your Home Assistant configuration directory. See docs/EXPERIMENTAL_MACOS.md; the warning log has details. No sign-in was attempted."
+    },
+    "progress": {
+      "cloud_add_devices": "Adding the selected trackers.",
+      "cloud_import": "Contacting iCloud and preparing your accessory keys. This may take a few minutes."
     },
     "abort": {
+      "cloud_no_accessories": "No decryptable accessories were returned. Confirm that your AirTag is already paired to this account. Some device types or shared accessories may be unsupported.",
+      "cloud_invalid_accessory": "The retrieved accessory is not compatible with the installed tracking library. No tracker was saved.",
+      "already_configured": "This accessory has already been added.",
       "unknown_error": "An unexpected error occurred. Please try again later.",
       "reauth_successful": "Re-authentication was successful",
       "wrong_account": "This is a different Apple Account. Please sign in with the account of this entry"
@@ -110,6 +187,7 @@
   "selector": {
     "device_type": {
       "options": {
+        "icloud": "Import from iCloud without a Mac (experimental)",
         "static": "Static-key tag (OpenHaystack)",
         "rolling_derived": "Rolling-key tag (AirTag)",
         "rolling_pre_generated": "Rolling-key tag (pre-generated)"

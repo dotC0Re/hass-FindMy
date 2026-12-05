@@ -19,6 +19,33 @@ been fixed so far, and what is still open, is listed in [docs/STATUS.md](docs/ST
       might start throwing errors after a while, so private servers are preferred. Google is your friend.
 3. Enjoy!
 
+## Getting your device keys
+
+For an AirTag or compatible accessory that is already paired to your Apple Account,
+choose **Add device → Import from iCloud without a Mac (experimental)**. The setup
+guides you through a temporary Apple sign-in, 2FA, choosing an existing Apple device,
+entering that device's passcode, and selecting one or more accessories to import
+without signing in again for each tracker. It needs a
+usable iCloud Keychain recovery record. Leave the Anisette URL blank to reuse the
+experimental macOS backend or remote server of an existing account with the same
+email; a separate server is not required when that macOS backend is already working.
+See [requirements, storage and limitations](docs/ICLOUD_IMPORT.md).
+
+This retrieves keys for an existing accessory; pairing a new AirTag still happens
+in Apple's Find My app. The import does not create a location-fetching Apple Account
+entry: add one separately if you want network locations. Local Bluetooth tracking
+works without an account entry.
+
+Existing `.plist` and `.json` files can still be uploaded as a **rolling-key device
+with derived keys**. Mac exports from [OpenTagViewer](https://github.com/parawanderer/OpenTagViewer)
+and [FindMy.py's export tool](https://docs.mikealmel.ooo/FindMy.py/getstarted/02-fetching.html)
+remain alternatives. [export-findmy](https://github.com/stek29/export-findmy) can
+also export directly from iCloud; a Mac is not universally required for key retrieval.
+
+For custom OpenHaystack / macless-haystack tags, choose **static-key device** and
+enter the private key in base64. Generate that key when provisioning the custom
+tag; generating a random key cannot recover an existing AirTag's keys.
+
 ## Switching from the original integration
 
 Both integrations use the domain `findmy`, so only one of them can be installed. Make a backup
@@ -75,7 +102,8 @@ locked. Please open an issue with Apple's answer instead.
 Since October 2026 Apple turns away sign-ins of the FindMy.py library for many accounts, whatever
 Anisette provider is used ("This action cannot be completed at this time."). The library's
 authors are working on it; see [FindMy.py #278](https://github.com/malmeloo/FindMy.py/issues/278).
-Until a fixed library is released, signing in is not expected to work. Local Bluetooth tracking
+The default Android backend remains affected. The experimental macOS option below
+provides an alternative that still needs live verification. Local Bluetooth tracking
 does not need an account and is not affected.
 
 ## Integrated Anisette provider
@@ -86,6 +114,14 @@ the server of the `anisette` package. The bundle is downloaded once, kept as
 against a checksum of the libraries in it, recorded at that first download. A damaged file is
 repaired from a download that matches this checksum. If the check fails for good, the error names
 the file; deleting it accepts a newly downloaded bundle.
+
+## Experimental macOS Anisette backend
+
+An opt-in implementation of FindMy.py PR #279 is available. It preserves existing
+sessions and requires a separately supplied, checksum-verified Apple macOS binary.
+See [setup, session handling and rollback](docs/EXPERIMENTAL_MACOS.md) before enabling
+**Use experimental macOS Anisette backend** in the account's advanced options.
+This backend has not been verified against Apple by this fork.
 
 ## Debug logs
 

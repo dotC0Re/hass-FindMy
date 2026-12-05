@@ -52,6 +52,8 @@ from custom_components.findmy.anisette_libs import (
     anisette_libs_path,
 )
 from custom_components.findmy.const import DOMAIN
+from custom_components.findmy.experimental_macos import MacOSBackendError
+from custom_components.findmy.icloud_flow import CLOUD_ERROR_KEYS
 
 from .offline import FakeDownload, install_network_guard, make_library_archive
 
@@ -1138,7 +1140,7 @@ def test_flow_error_keys_match_translations():
     aborts = set(_ABORT_KEY.findall(source))
 
     assert "invalid_auth" in errors, "the pattern must find the error keys"
-    assert errors == set(config["error"])
+    assert errors | CLOUD_ERROR_KEYS == set(config["error"])
     assert aborts <= set(config["abort"])
 
 
@@ -1928,3 +1930,107 @@ async def test_failed_provisioning_is_a_form_error_with_what_apple_answered(hass
 def test_error_text_for_a_failed_provisioning_has_its_placeholder():
     strings = json.loads((_COMPONENT / "translations" / "en.json").read_text(encoding="utf-8"))
     assert "{apple_message}" in strings["config"]["error"]["anisette_failed"]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (MacOSBackendError("missing test binary"), "macos_binary_invalid"),
+        (
+            config_flow.MacOSRequirementsError("emulator install failed"),
+            "macos_requirements_unavailable",
+        ),
+    ],
+)
+async def test_experimental_preparation_failure_stops_before_account_creation(
+    hass, accounts, monkeypatch, error, expected
+):
+    created, _state = accounts
+    monkeypatch.setattr(
+        config_flow,
+        "async_ensure_binary",
+        AsyncMock(side_effect=error),
+    )
+    info = login_input()
+    info["advanced_options"]["experimental_macos"] = True
+    result = await make_flow(hass).async_step_acc_login(info)
+    assert result["errors"] == {"base": expected}
+    assert not created
+
+
+async def test_experimental_rejects_remote_url_without_starting_login(hass, accounts):
+    created, _state = accounts
+    info = login_input(anisette_url="https://example.com")
+    info["advanced_options"]["experimental_macos"] = True
+    result = await make_flow(hass).async_step_acc_login(info)
+    assert result["errors"] == {"base": "macos_remote_conflict"}
+    assert not created
+
+
+async def test_experimental_setup_saves_distinct_provider_and_skips_android_libs(
+    hass, libs, monkeypatch, tmp_path
+):
+    binary = tmp_path / "CoreADI.x86_64"
+    ensure = AsyncMock(return_value=binary)
+    monkeypatch.setattr(config_flow, "async_ensure_binary", ensure)
+    provider_factory = MagicMock()
+    monkeypatch.setattr(config_flow, "MacOSAnisetteProvider", provider_factory)
+    account = make_account(final_state=LoginState.LOGGED_IN)
+    saved = copy.deepcopy(ACCOUNT_JSON)
+    saved["anisette"] = {
+        "type": "aniMacOSExperimental",
+        "version": 1,
+        "device": {"UUID": "mac-device"},
+        "adi_pb": "opaque-state",
+    }
+    account.to_json = MagicMock(return_value=saved)
+    constructor = MagicMock(return_value=account)
+    monkeypatch.setattr(config_flow, "MacOSAppleAccount", constructor)
+    info = login_input()
+    info["advanced_options"]["experimental_macos"] = True
+    result = await make_flow(hass).async_step_acc_login(info)
+    assert result["type"] == "create_entry"
+    assert result["data"]["account_data"]["anisette"] == saved["anisette"]
+    assert result["data"]["account_data"]["account"]["password"] is None
+    assert libs.calls == 0
+    provider_factory.assert_called_once_with(binary)
+    constructor.assert_called_once_with(provider_factory.return_value)
+
+
+async def test_experimental_reauth_defaults_to_saved_backend_and_preserves_identity(
+    hass, libs, monkeypatch, tmp_path
+):
+    saved = stored_account(
+        {
+            "type": "aniMacOSExperimental",
+            "version": 1,
+            "device": {"UUID": "saved-mac"},
+            "adi_pb": "opaque-state",
+        }
+    )
+    original = copy.deepcopy(saved)
+    entry = add_account_entry(hass, account_data=saved)
+    flow = reauth_flow(hass, entry)
+    form = await flow.async_step_reauth_confirm()
+    assert form["data_schema"] is not None
+    advanced = form["data_schema"].schema["advanced_options"].schema.schema
+    key = next(key for key in advanced if key == "experimental_macos")
+    assert key.description["suggested_value"] is True
+    binary = tmp_path / "CoreADI.x86_64"
+    monkeypatch.setattr(config_flow, "async_ensure_binary", AsyncMock(return_value=binary))
+    account = make_account(final_state=LoginState.LOGGED_IN)
+    account.to_json = MagicMock(return_value=copy.deepcopy(saved))
+    factory = MagicMock()
+    factory.from_json.return_value = account
+    monkeypatch.setattr(config_flow, "MacOSAppleAccount", factory)
+    # Omitting advanced input must preserve the saved backend too.
+    result = await flow.async_step_reauth_confirm(login_input())
+    assert result["reason"] == "reauth_successful"
+    assert saved == original
+    assert entry.data["account_data"]["anisette"] == original["anisette"]
+    assert libs.calls == 0
+    factory.assert_not_called()
+    restored = factory.from_json.call_args.args[0]
+    assert restored["anisette"] == original["anisette"]
+    assert restored["login"] == {"state": LoginState.LOGGED_OUT.value, "data": {}}
+    assert factory.from_json.call_args.kwargs["anisette_libs_path"] == binary

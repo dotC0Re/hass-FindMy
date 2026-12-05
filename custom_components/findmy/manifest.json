@@ -1,14 +1,25 @@
 {
   "domain": "findmy",
   "name": "FindMy",
-  "codeowners": ["@dotC0Re"],
+  "codeowners": [
+    "@dotC0Re"
+  ],
   "config_flow": true,
-  "dependencies": ["bluetooth", "file_upload"],
+  "dependencies": [
+    "bluetooth",
+    "file_upload"
+  ],
   "documentation": "https://github.com/dotC0Re/hass-FindMy",
   "integration_type": "device",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/dotC0Re/hass-FindMy/issues",
-  "loggers": ["findmy"],
-  "requirements": ["FindMy==0.10.2", "anisette==1.2.4"],
-  "version": "2026.11.5"
+  "loggers": [
+    "findmy"
+  ],
+  "requirements": [
+    "FindMy==0.10.2",
+    "anisette==1.2.4",
+    "protobuf>=5.28.1,<8"
+  ],
+  "version": "2026.12.5"
 }

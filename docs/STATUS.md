@@ -72,6 +72,16 @@ Last updated: 2026-12-05, after checking upstream and its forks for news about t
 | S5 | Realignment refreshes are debounced and only run when the alignment really moved. The README warns that presence is not a security feature. | No plausibility check for alignments taken from Bluetooth, on purpose: the check proposed in the review (reject an index behind what the clock expects) would lock out exactly the accessory whose battery was empty for a while, which the local path has to find again. A replayed advertisement can therefore still fake presence and delay the network location by its age. |
 | S7 | E-mail addresses are masked in the config flow logs. | The FindMy library logs the user name at info level; device names still contain name and e-mail. |
 
+## Experimental macOS backend
+
+An opt-in macOS Anisette backend adapts FindMy.py PR #279 without upgrading the
+released FindMy/Anisette packages used by existing sessions. It uses a private
+MIT-licensed Anisette subset and a commit-pinned macOS emulator dependency, checks
+a separately supplied Apple executable before use, and stores a distinct provider
+marker with the macOS device state. Legacy and remote account entries are not
+migrated. See [setup and rollback](EXPERIMENTAL_MACOS.md). Live sign-in and report
+fetching have not been verified by this fork.
+
 ## Open
 
 | Finding | Summary |
