@@ -13,7 +13,8 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from findmy import LoginState
-from homeassistant.exceptions import ConfigEntryError
+from homeassistant import requirements as ha_requirements
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 
 from custom_components.findmy import account as account_module
 from custom_components.findmy import config_flow
@@ -98,16 +99,22 @@ async def test_missing_binary_does_not_install_emulator(hass, monkeypatch):
     install.assert_not_called()
 
 
-async def test_emulator_install_failure_prevents_account_restore(hass, monkeypatch, binary):
+async def test_emulator_install_failure_retries_account_restore(hass, monkeypatch, binary):
     hass.config.skip_pip = False
     monkeypatch.setattr(mac, "binary_path", lambda _: binary)
-    monkeypatch.setattr(
-        mac,
-        "async_process_requirements",
-        AsyncMock(side_effect=mac.RequirementsNotFound("findmy", [mac.MACOS_REQUIREMENT])),
+    # Keep HA's real requirements manager, including its failed-install cache.
+    install = MagicMock(
+        side_effect=[
+            (set(), {mac.MACOS_REQUIREMENT}),
+            ({mac.MACOS_REQUIREMENT}, set()),
+        ],
     )
-    with pytest.raises(ConfigEntryError, match="Could not install the optional"):
-        await account_module.async_local_anisette_libs(hass, {"anisette": {"type": mac.MACOS_TYPE}})
+    monkeypatch.setattr(ha_requirements, "_install_requirements_if_missing", install)
+    data = {"anisette": {"type": mac.MACOS_TYPE}}
+    with pytest.raises(ConfigEntryNotReady, match="Could not install the optional"):
+        await account_module.async_local_anisette_libs(hass, data)
+    assert await account_module.async_local_anisette_libs(hass, data) == binary
+    assert install.call_count == 2
 
 
 async def test_experimental_backend_respects_skip_pip(hass, monkeypatch, binary):

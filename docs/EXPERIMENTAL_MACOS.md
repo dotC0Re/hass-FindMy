@@ -91,8 +91,10 @@ Do not repeatedly retry an Apple rejection: new setup attempts create new device
 - **Backend and remote URL selected together:** clear the remote URL or disable
   the experimental option.
 - **Emulator installation failure:** check GitHub/PyPI access and the dependency
-  installation log. Restart Home Assistant before retrying; its dependency
-  manager remembers failed installs. No Apple sign-in has been attempted.
+  installation log. During startup, Home Assistant automatically retries account
+  setup after an installation failure. During a new-account setup, restart Home
+  Assistant before retrying; its dependency manager remembers failed installs.
+  No Apple sign-in has been attempted.
 - **Provisioning rejection:** the warning includes Apple's numeric status only.
   Stop retrying and report that code, integration version and host architecture.
 - **Initialization failure:** report the exception type, host and Python version.
