@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib.util
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -80,6 +79,10 @@ def binary(hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch) -> Path:
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     monkeypatch.setattr(mac, "BINARY_SHA256", digest)
     monkeypatch.setattr(vendored_macos, "_BINARY_SHA256", digest)
+    # The emulator counts as installed and importable, as after a successful preparation;
+    # the tests of a missing emulator replace this again.
+    monkeypatch.setattr(mac, "emulator_installed", lambda: True)
+    monkeypatch.setattr(mac, "emulator_import_failure", lambda: None)
     # The conftest's hass skips the installer; it must not run either way.
     monkeypatch.setattr(
         mac, "async_process_requirements", AsyncMock(side_effect=AssertionError("installer ran"))
@@ -131,7 +134,9 @@ async def test_failed_preparation_tells_home_assistant_why(
         _ = await async_local_anisette_libs(hass, macos_account_state())
 
     assert type(caught.value) is raised
-    assert str(caught.value) == str(error)
+    # A damaged state gets the way out appended; every other text is passed on as it is.
+    assert str(caught.value).startswith(str(error))
+    assert (str(caught.value) == str(error)) is not isinstance(error, MacOSStateError)
 
 
 @pytest.mark.parametrize(("error", "raised"), BACKEND_FAILURES)
@@ -151,7 +156,9 @@ async def test_failed_restore_tells_home_assistant_why(
         )
 
     assert type(caught.value) is raised
-    assert str(caught.value) == str(error)
+    # A damaged state gets the way out appended; every other text is passed on as it is.
+    assert str(caught.value).startswith(str(error))
+    assert (str(caught.value) == str(error)) is not isinstance(error, MacOSStateError)
     assert storage.worker._stop_callbacks == {}
 
 
@@ -203,22 +210,20 @@ async def test_damaged_macos_state_fails_the_setup_with_instructions(
     assert storage.worker._stop_callbacks == {}
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("macos_adi_emulator") is not None,
-    reason="the emulator is installed here; the test needs it missing",
-)
 async def test_missing_emulator_fails_the_setup_with_the_reason(
     hass: HomeAssistant, storage: RuntimeStorage, binary: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With --skip-pip, or an install that did not land: the real provider, no emulator."""
-    monkeypatch.setattr(vendored_macos, "Adid", None)
-    state = macos_account_state()
+    """With --skip-pip, or an install that did not land: the preparation says so (E-3).
 
-    path = await async_local_anisette_libs(hass, state)
-    with pytest.raises(ConfigEntryError, match="ModuleNotFoundError"):
-        _ = await AccountRuntime.async_load(
-            storage.worker, "entry-1", state, anisette_libs_path=path
-        )
+    The emulator is only built when the account first needs it, so nothing but the
+    preparation can find it missing while the entry is set up.
+    """
+    hass.config.skip_pip = True
+    monkeypatch.setattr(mac, "emulator_installed", lambda: False)
+    monkeypatch.setattr(mac, "emulator_import_failure", lambda: "ModuleNotFoundError")
+
+    with pytest.raises(ConfigEntryError, match="not installed"):
+        _ = await async_local_anisette_libs(hass, macos_account_state())
 
     assert storage.worker._stop_callbacks == {}
 

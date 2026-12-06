@@ -414,15 +414,18 @@ _PENDING_CLOSES: set[asyncio.Task[None]] = set()
 class MacOSAnisetteProvider(BaseAnisetteProvider):
     """Adapt the isolated macOS ADI backend to FindMy 0.10.2's provider API.
 
-    Construct, use, serialize and close only on the owning FindMy worker.
-    Emulator calls stay on that worker instead of the HA event loop.
+    Construct, use, serialize and close only on the owning FindMy worker. The emulator
+    itself runs in a thread of its own (see _vendor/anisette_macos/macos.py), so that neither
+    the worker's loop nor Home Assistant's waits for emulation, and it is built on first use,
+    not here.
     """
 
     def __init__(self, path: Path, state: Mapping[str, Any] | None = None) -> None:
         """Build a new emulated Mac, or restore one from ``state``.
 
-        Raises MacOSBinaryError for the binary, MacOSStateError for a missing or damaged
-        ``state``, and MacOSEmulatorError if the emulator cannot be imported or does not start.
+        Raises MacOSBinaryError for the binary and MacOSStateError for a missing or damaged
+        ``state``. The emulator is imported and started by the first call of get_headers,
+        which raises MacOSEmulatorError if that fails.
         """
         super().__init__()
         self._session = None
@@ -472,12 +475,11 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
             )
             adi_pb = None
         try:
+            # Checks the saved state and the binary once more; no emulator is built yet.
             self._adi = MacOSADI(self._device.adi_id, adi_pb, str(path))
-        except ImportError as err:
-            msg = f"The macOS ADI emulator cannot be imported ({type(err).__name__})"
-            raise MacOSEmulatorError(msg) from None
         except Exception as err:  # noqa: BLE001  # sanitize emulator boundary failures
-            msg = f"The macOS ADI emulator did not start ({type(err).__name__})"
+            # The state passed the checks above, so this is not damaged data.
+            msg = f"The macOS ADI emulator could not be set up ({type(err).__name__})"
             raise MacOSEmulatorError(msg) from None
         self._session = ProvisioningSession(self._adi, self._device)
 
@@ -536,17 +538,33 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
         if self._session is None:
             msg = "The macOS Anisette provider is closed"
             raise MacOSBackendError(msg)
+        from ._vendor.anisette_macos._session import (
+            ProvisioningError,  # load only for experimental accounts
+        )
+        from ._vendor.anisette_macos.macos import (
+            EmulatorError,  # load only for experimental accounts
+        )
+
         try:
-            if not await self._session.is_provisioned():
+            # The first use of the emulator in this call: on the very first one it is
+            # imported and the emulated daemon is booted. Apple has not been contacted yet.
+            provisioned = await self._session.is_provisioned()
+        except Exception as err:  # noqa: BLE001  # sanitize emulator boundary failures
+            # The texts of the vendored EmulatorError (a deadline, a thread that does not
+            # stop) carry no state; of anything else only the type is safe to show.
+            detail = str(err) if isinstance(err, EmulatorError) else type(err).__name__
+            msg = f"The macOS ADI emulator failed ({detail})"
+            raise MacOSEmulatorError(msg) from None
+        try:
+            if not provisioned:
                 await self._session.provision()
             otp = await self._session.request_otp()
+        except ProvisioningError as err:
+            # Its text names the step and the problem in fixed words, see _session.py.
+            msg = f"Experimental macOS Anisette: {err}"
+            raise MacOSBackendError(msg) from None
         except Exception as err:  # noqa: BLE001  # sanitize emulator/HTTP boundary failures
-            # Preserve safe provisioning status; other errors expose only their type.
-            from ._vendor.anisette_macos._session import (
-                ProvisioningError,  # load only for experimental accounts
-            )
-
-            detail = str(err) if isinstance(err, ProvisioningError) else type(err).__name__
+            detail = str(err) if isinstance(err, EmulatorError) else type(err).__name__
             msg = f"Experimental macOS Anisette failed: {detail}"
             raise MacOSBackendError(msg) from None
         self._headers = {
@@ -582,12 +600,23 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
         close a no-op.
         """
         session, self._session = self._session, None
+        self._close_emulator()
         if session is None:
             return
         try:
             await session.close()
         except Exception as err:  # noqa: BLE001  # the account must still close its sessions
             _LOGGER.warning("Closing the macOS Anisette provider failed (%s)", type(err).__name__)
+
+    def _close_emulator(self) -> None:
+        """Stop the emulator's thread and drop the emulator. Idempotent, and never raises."""
+        adi = getattr(self, "_adi", None)  # missing if the constructor failed before it
+        if adi is None:
+            return
+        try:
+            adi.close()
+        except Exception as err:  # noqa: BLE001  # closing must go on
+            _LOGGER.warning("Stopping the macOS ADI emulator failed (%s)", type(err).__name__)
 
     def close_soon(self) -> None:
         """Close from synchronous code, for a provider whose owner could not be built.
@@ -601,6 +630,7 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             self._session = None
+            self._close_emulator()
             return
         task = loop.create_task(self.close())
         _PENDING_CLOSES.add(task)

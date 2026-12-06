@@ -2096,6 +2096,8 @@ def fake_binary(hass, monkeypatch) -> Path:
     monkeypatch.setattr(mac, "BINARY_SHA256", digest)
     monkeypatch.setattr(vendored_macos, "_BINARY_SHA256", digest)
     monkeypatch.setattr(mac, "emulator_installed", lambda: True)
+    # The preparation imports the emulator before it calls the backend ready.
+    monkeypatch.setattr(mac, "emulator_import_failure", lambda: None)
     monkeypatch.setattr(
         mac, "async_process_requirements", AsyncMock(side_effect=AssertionError("installer ran"))
     )

@@ -13,8 +13,15 @@ offline tests do not establish that Apple currently accepts a new sign-in.
    pinned macOS emulator is installed only when an experimental account is set up
    or restored, after the supplied binary passes validation. Legacy and remote
    accounts do not install it. Installation needs access to GitHub and PyPI;
-   no Git executable is required. Once it is installed from the pinned archive,
-   later starts do not install it again and do not need GitHub.
+   no Git executable is required. The archive is checked against a SHA-256 recorded in
+   the integration before anything of it is unpacked or built; what the build and the
+   emulator pull from PyPI (setuptools, unicorn, certifi) is not covered by that check.
+   Once the emulator is installed from the pinned archive, later starts do not install it
+   again and do not need GitHub, as long as Home Assistant's Python environment stays the
+   same. On Home Assistant OS and in the official container a Core update replaces that
+   environment, so the first start after every update installs the emulator again and
+   needs GitHub and PyPI once more. If Home Assistant runs with `--skip-pip`, it never
+   installs the emulator; the account then fails with a message that says so.
 2. Obtain the **x86_64 Mach-O executable** of Apple's macOS ADI daemon from a
    macOS installation/image you have access to. Upstream identifies the supported
    executable as the x86_64 slice of `/usr/libexec/adid` from macOS 26.7.1
@@ -68,17 +75,35 @@ at runtime, but access to the supported Apple executable is required.
   a new emulated device. Prefer testing with a separate account entry; back up
   Home Assistant first. Existing account entries for the same Apple ID cannot
   coexist, so a separate test entry needs a different Apple ID.
-- To switch back, disable the experimental option when reauthenticating, or
-  remove only the experimental account entry and add it with the previous
-  provider. Switching providers cannot reuse provisioning data across platforms.
-  Do not delete working legacy entries or `.storage/findmy.anisette_libs`.
+- To switch back, remove the experimental account entry and add the account again
+  with the previous provider. Home Assistant only offers a re-authentication, where
+  the option could be unticked, once the session of an entry has expired; it cannot
+  be started on demand. Switching providers cannot reuse provisioning data across
+  platforms. Do not delete working legacy entries or `.storage/findmy.anisette_libs`.
+- To remove the backend altogether, remove the experimental entries and delete
+  `CoreADI.x86_64`. The `macos-adi-emulator` package stays in Home Assistant's Python
+  environment until that is replaced; nothing imports it then.
+- The emulator package also installs a command `macos-adi-emulator`. Do not run it:
+  it registers a new device with Apple on its own and writes that device's secrets
+  to the home directory of the user who runs it. The integration never calls it.
 - Older integration versions cannot read experimental entries. Before downgrading,
   remove experimental account entries or restore a backup from before enabling
   them. Keep tracker keys and existing legacy sessions.
 
 The binary and saved provisioning state must remain available after restart.
 Config entries and `.storage` are normally included in Home Assistant backups;
-protect those backups as credentials. Do not publish debug dumps of the emulator.
+protect those backups as credentials. Apple's binary lies under `.storage` too and is
+therefore part of every such backup, including copies that are uploaded elsewhere.
+Do not publish debug dumps of the emulator.
+
+## How the emulator runs, and what that means
+
+The emulator runs inside the Home Assistant process, in a thread of its own per account.
+Each call has a time limit of 90 seconds, a guess that nothing was measured against;
+after a call that runs out of time or fails, the emulator is thrown away and rebuilt from
+the last state that was known to be good. A fault in the emulator's native library
+(Unicorn) would still end Home Assistant as a whole: there is no process isolation. Every
+setup attempt that gets as far as Apple registers a new emulated Mac for the Apple ID.
 
 ## Verification and troubleshooting
 
@@ -91,12 +116,24 @@ Do not repeatedly retry an Apple rejection: new setup attempts create new device
   and exact SHA-256. No Apple request has been made for this failure.
 - **Backend and remote URL selected together:** clear the remote URL or disable
   the experimental option.
-- **Emulator installation failure:** check GitHub/PyPI access and the dependency
-  installation log. During startup, Home Assistant retries the account setup by
-  itself; in a new setup, submit the form again. No Apple sign-in has been
-  attempted.
-- **Provisioning rejection:** the warning includes Apple's numeric status only.
-  Stop retrying and report that code, integration version and host architecture.
+- **Emulator installation failure, or "not installed yet":** the form waits at
+  most a minute for the installation and then says that it may still be running;
+  it goes on in the background, so submit the form again a few minutes later. If
+  it failed, check GitHub/PyPI access and the dependency installation log. During
+  startup, Home Assistant retries the account setup by itself, three installations
+  at most per run; after that the entry shows the reason and a restart tries again.
+  No Apple sign-in has been attempted.
+- **Emulator missing or not starting:** the emulator is not installed (for example
+  with `--skip-pip`), cannot be imported on this host, or failed before anything was
+  sent to Apple. The message names the case and the type of the error. Trying again
+  does not help until the installation changes.
+- **Saved state cannot be used:** the stored state of the emulated Mac is damaged.
+  Re-authentication cannot repair it and does not replace it on its own: remove the
+  entry and add the account again, which registers a new emulated device.
+- **Provisioning failure:** the message names the step (looking up the URLs,
+  starting, finishing) and what was wrong with Apple's answer, with Apple's numeric
+  status at most, never a value from the answer. Stop retrying and report that
+  message, the integration version and the host architecture.
 - **Initialization failure:** report the exception type, host and Python version.
   Do not substitute another Apple binary or disable checksum verification.
 - **Missing Find My token:** the existing token validation still refuses to create

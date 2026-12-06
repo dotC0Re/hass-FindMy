@@ -570,7 +570,8 @@ async def test_damaged_state_is_a_state_error_and_starts_no_emulator(
     await provider.close()
     with pytest.raises(mac.MacOSStateError, match=message) as error:
         mac.MacOSAnisetteProvider.from_json(state, binary=binary)
-    assert len(emulator) == 1
+    # The emulator is built on first use; neither provider got that far.
+    assert emulator == []
     assert "secret" not in str(error.value)
 
 
@@ -586,8 +587,11 @@ async def test_valid_state_restores_without_a_state_error(binary, emulator):
     state = provider.to_json()
     await provider.close()
     restored = mac.MacOSAnisetteProvider.from_json(state, binary=binary)
+    # Restoring builds no emulator; the first call does, once.
+    assert emulator == []
+    _ = await restored.get_headers("ignored", "ignored")
     await restored.close()
-    assert len(emulator) == 2
+    assert len(emulator) == 1
 
 
 def test_restore_without_binary_path_is_a_binary_error(binary):
@@ -598,14 +602,18 @@ def test_restore_without_binary_path_is_a_binary_error(binary):
         mac.MacOSAppleAccount.from_json(data, anisette_libs_path=None)
 
 
-def test_emulator_that_cannot_be_imported_is_an_emulator_error(binary, monkeypatch):
+async def test_emulator_that_cannot_be_imported_is_an_emulator_error(binary, monkeypatch):
     def missing():
         msg = "macos_adi_emulator at /secret/path"
         raise ModuleNotFoundError(msg)
 
     monkeypatch.setattr(macos, "_adid_class", missing)
-    with pytest.raises(mac.MacOSEmulatorError, match=r"cannot be imported \(ModuleNotFoundError\)"):
-        mac.MacOSAnisetteProvider(binary)
+    # The emulator is imported by the first call, in its own thread.
+    provider = mac.MacOSAnisetteProvider(binary)
+    with pytest.raises(mac.MacOSEmulatorError, match=r"failed \(ModuleNotFoundError\)") as raised:
+        _ = await provider.get_headers("ignored", "ignored")
+    assert "secret" not in str(raised.value)
+    await provider.close()
 
 
 @pytest.mark.parametrize("error", [ValueError, KeyError, TypeError, RuntimeError])
@@ -622,11 +630,14 @@ async def test_emulator_that_does_not_start_is_an_emulator_error(
         raise error(detail)
 
     monkeypatch.setattr(macos, "Adid", broken)
-    for attempt in (lambda: mac.MacOSAnisetteProvider(binary), lambda: _restore(state, binary)):
-        with pytest.raises(mac.MacOSEmulatorError, match="did not start") as raised:
-            attempt()
+    for build in (lambda: mac.MacOSAnisetteProvider(binary), lambda: _restore(state, binary)):
+        # Building the provider starts nothing; the first call boots the emulator.
+        started = build()
+        with pytest.raises(mac.MacOSEmulatorError, match="emulator failed") as raised:
+            _ = await started.get_headers("ignored", "ignored")
         assert error.__name__ in str(raised.value)
         assert "secret" not in str(raised.value)
+        await started.close()
 
 
 def _restore(state, binary):
@@ -763,8 +774,8 @@ async def test_real_provisioning_checks_apple_status_before_reading_keys(fail_at
     replies = [
         {
             "urls": {
-                "midStartProvisioning": "https://example.invalid/start",
-                "midFinishProvisioning": "https://example.invalid/finish",
+                "midStartProvisioning": "https://gsa.apple.com/start",
+                "midFinishProvisioning": "https://gsa.apple.com/finish",
             }
         },
         {"Response": failure if fail_at_start else {"spim": base64.b64encode(b"spim").decode()}},
@@ -775,7 +786,7 @@ async def test_real_provisioning_checks_apple_status_before_reading_keys(fail_at
             httpx.Response(
                 200,
                 content=plistlib.dumps(data),
-                request=httpx.Request("POST", "https://example.invalid"),
+                request=httpx.Request("POST", "https://gsa.apple.com"),
             )
             for data in replies
         ]
@@ -1073,3 +1084,55 @@ async def test_missing_find_my_token_still_reaches_the_flow_as_the_librarys_key_
     finally:
         await account.close()
     assert config_flow._is_missing_find_my_token(error.value)
+
+
+# --- The provider and the emulator's thread ------------------------------------------------
+
+
+async def test_closing_the_provider_stops_the_emulator_thread(binary, emulator):
+    """The emulator runs in a thread of its own (E-2), which must not outlive its account."""
+    provider = mac.MacOSAnisetteProvider(binary)
+    _ = await provider.get_headers("ignored", "ignored")
+    thread = provider._adi._current
+    assert thread is not None
+    assert thread.alive
+
+    await provider.close()
+    await asyncio.wait_for(asyncio.wrap_future(thread.finished), 5)
+
+    assert provider._adi._current is None
+    # Closing again changes nothing, and a closed provider says so instead of starting anew.
+    await provider.close()
+    with pytest.raises(mac.MacOSBackendError, match="closed"):
+        _ = await provider.get_headers("ignored", "ignored")
+    assert len(emulator) == 1
+
+
+async def test_refused_provisioning_reaches_the_user_in_the_sessions_words(binary, emulator):
+    """Its text names the step and the problem already; it is quoted, not wrapped again."""
+    provider = mac.MacOSAnisetteProvider(binary)
+    assert provider._session is not None
+    emulator_answer = "Finishing provisioning failed: Apple's answer has no 'ptm'"
+    provider._session.is_provisioned = AsyncMock(return_value=False)
+    provider._session.provision = AsyncMock(side_effect=_session.ProvisioningError(emulator_answer))
+
+    with pytest.raises(mac.MacOSBackendError) as error:
+        _ = await provider.get_headers("ignored", "ignored")
+
+    assert type(error.value) is mac.MacOSBackendError  # Apple was contacted
+    assert str(error.value) == f"Experimental macOS Anisette: {emulator_answer}"
+    await provider.close()
+
+
+async def test_emulator_deadline_is_an_emulator_error_with_its_own_text(binary, emulator):
+    """The first use of the emulator in a call: nothing was sent to Apple yet."""
+    provider = mac.MacOSAnisetteProvider(binary)
+    assert provider._session is not None
+    deadline = "The macOS ADI call is_machine_provisioned did not finish within 90 s"
+    provider._session.is_provisioned = AsyncMock(side_effect=macos.EmulatorTimeoutError(deadline))
+
+    with pytest.raises(mac.MacOSEmulatorError) as error:
+        _ = await provider.get_headers("ignored", "ignored")
+
+    assert str(error.value) == f"The macOS ADI emulator failed ({deadline})"
+    await provider.close()

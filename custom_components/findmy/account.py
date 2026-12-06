@@ -63,6 +63,7 @@ from .experimental_macos import (
     MacOSAppleAccount,
     MacOSBackendError,
     MacOSRequirementsError,
+    MacOSStateError,
     async_ensure_binary,
     uses_macos,
 )
@@ -209,6 +210,13 @@ def _macos_setup_error(err: MacOSBackendError) -> ConfigEntryError | ConfigEntry
     """
     if isinstance(err, MacOSRequirementsError):
         return ConfigEntryNotReady(str(err))
+    if isinstance(err, MacOSStateError):
+        # The entry is where the user reads this; the error itself only says what is wrong.
+        way_out = (
+            "Remove this entry and add the account again; "
+            "that registers a new emulated device with Apple."
+        )
+        return ConfigEntryError(f"{err}. {way_out}")
     return ConfigEntryError(str(err))
 
 

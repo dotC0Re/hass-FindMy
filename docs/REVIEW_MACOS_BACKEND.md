@@ -15,6 +15,31 @@ Nothing was run against Apple, with the real `adid` binary, with the emulator in
 a real Home Assistant. Statements about Home Assistant OS and the official container are
 derived from Home Assistant's source and Dockerfile, not observed.
 
+## Status of the findings
+
+Fixed on 2026-12-06, after the review (four parallel fix sessions, merged and wired
+together on `main`, version 2026.12.2):
+
+| Finding | State |
+|---|---|
+| E-1 | Fixed for the archive: the requirement carries its SHA-256. `unicorn` is put back to 2.1.4 after the emulator's install (reasoned from Home Assistant's source, tested with its installer mocked). Open: setuptools for the build and `certifi` are still resolved freely. |
+| E-2 | Partly fixed: the emulator runs in a thread of its own per account, off the worker loop, with a deadline of 90 s per call and a stop through the engine. Open: no process isolation, so a fault in Unicorn's native code still ends Home Assistant; a hang while the emulated daemon boots cannot be stopped; nothing was measured or run against the real emulator. |
+| E-3 | Fixed: the preflight imports the emulator; a missing or unusable emulator, a wrong binary and a damaged state end as an entry error with the reason. |
+| E-4 | Not fixable while the emulator comes from GitHub; the documentation now says that every Core update on Home Assistant OS and Container installs it again. |
+| E-5 | Fixed: only this requirement is forgotten, the preflight is serialised, three failed installs per run at most, and the form waits a minute at most. |
+| E-6 | Fixed: provisioning, sign-in and MobileMe answers that are wrong in any probed way raise errors that name the step and the field. |
+| E-7 | Fixed. |
+| E-8 | Fixed: error classes and form errors of their own; damaged state is reported as such everywhere. |
+| E-9, E-10, E-11, E-13, E-14, E-17 | Fixed. |
+| E-12 | Fixed for the preflight (one open, regular file only, bounded read). The file is still read again by the provider, the vendored code and the emulator. |
+| E-16 | Fixed for the vendored loggers; `httpcore` is unchanged. |
+| E-19 | Largely fixed: the sign-in runs against a fake server in the suite, the round trip fails without restored files, the provisioning has a test per failure. |
+| E-15, E-18, E-20, E-21 | E-18 and E-20 are documented; E-15 and E-21 are unchanged. |
+
+The recommendation below stands in a weaker form: the backend can no longer stall the
+fetches of other accounts, but it still runs unverified third-party emulation inside Home
+Assistant, and nothing of it has run against Apple or with the real binary.
+
 ## Verdict
 
 No high-severity finding. The security-relevant basics are in order: the binary check cannot be
@@ -241,6 +266,8 @@ the user's copy.
 
 ## Where the details are
 
-The five reviewer reports and their probe tests (about 80 probes) are untracked files in the
-review sessions' worktrees. They are the starting point for fixing the findings and are gone
-once those sessions are archived.
+The five reviewer reports and their probe tests (about 80 probes) were untracked files of the
+review sessions. Most probes became tests of the suite with the fixes
+(`tests/test_macos_provisioning.py`, `tests/test_macos_emulator_isolation.py`,
+`tests/test_macos_signin.py`, `tests/test_account_macos.py` and additions to the existing
+files).
