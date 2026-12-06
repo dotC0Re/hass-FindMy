@@ -83,7 +83,9 @@ def emulator(monkeypatch):
         instances.append(daemon)
         return daemon
 
-    monkeypatch.setattr(macos, "Adid", create)
+    monkeypatch.setattr(
+        macos, "_IN_PROCESS_EMULATOR_FOR_TESTS", lambda: SimpleNamespace(Adid=create)
+    )
     return instances
 
 
@@ -607,7 +609,7 @@ async def test_emulator_that_cannot_be_imported_is_an_emulator_error(binary, mon
         msg = "macos_adi_emulator at /secret/path"
         raise ModuleNotFoundError(msg)
 
-    monkeypatch.setattr(macos, "_adid_class", missing)
+    monkeypatch.setattr(macos, "_IN_PROCESS_EMULATOR_FOR_TESTS", missing)
     # The emulator is imported by the first call, in its own thread.
     provider = mac.MacOSAnisetteProvider(binary)
     with pytest.raises(mac.MacOSEmulatorError, match=r"failed \(ModuleNotFoundError\)") as raised:
@@ -629,7 +631,9 @@ async def test_emulator_that_does_not_start_is_an_emulator_error(
         detail = "/secret/path"
         raise error(detail)
 
-    monkeypatch.setattr(macos, "Adid", broken)
+    monkeypatch.setattr(
+        macos, "_IN_PROCESS_EMULATOR_FOR_TESTS", lambda: SimpleNamespace(Adid=broken)
+    )
     for build in (lambda: mac.MacOSAnisetteProvider(binary), lambda: _restore(state, binary)):
         # Building the provider starts nothing; the first call boots the emulator.
         started = build()

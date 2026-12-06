@@ -2320,7 +2320,7 @@ async def test_missing_emulator_is_not_reported_as_a_failure_at_apple(
     hass, fake_binary, monkeypatch
 ):
     """With --skip-pip, or an install that did not land: the real provider, no emulator."""
-    monkeypatch.setattr(vendored_macos, "Adid", None)
+    monkeypatch.setattr(vendored_macos, "_IN_PROCESS_EMULATOR_FOR_TESTS", None)
 
     result = await make_flow(hass).async_step_acc_login(macos_input())
 

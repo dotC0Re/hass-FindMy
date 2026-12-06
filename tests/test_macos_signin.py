@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import plistlib
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -84,7 +85,9 @@ def emulator(monkeypatch):
         daemon.request_otp.return_value = (b"machine-id", b"otp")
         return daemon
 
-    monkeypatch.setattr(macos, "Adid", create)
+    monkeypatch.setattr(
+        macos, "_IN_PROCESS_EMULATOR_FOR_TESTS", lambda: SimpleNamespace(Adid=create)
+    )
 
 
 def _encrypt_spd(key: bytes, spd: dict[str, Any]) -> bytes:
