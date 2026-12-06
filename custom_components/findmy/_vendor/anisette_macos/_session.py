@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import base64
 import plistlib
+import re
 import ssl
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import httpx
 
@@ -59,14 +60,13 @@ class ProvisioningSession:
             "X-Apple-I-Client-Time": time(),
         }
         start_provisioning_plist = await self._post(
+            _START,
             urls["midStartProvisioning"],
             plistlib.dumps({"Header": {}, "Request": {}}).decode(),
             extra_headers,
         )
 
-        spim_plist = plistlib.loads(start_provisioning_plist)
-        _check_status(spim_plist["Response"])
-        spim = base64.b64decode(spim_plist["Response"]["spim"])
+        spim = _blob(_START, _response(_START, start_provisioning_plist), "spim")
 
         cpim = await self._adi.start_provisioning(spim)
 
@@ -74,6 +74,7 @@ class ProvisioningSession:
             "X-Apple-I-Client-Time": time(),
         }
         end_provisioning_plist = await self._post(
+            _FINISH,
             urls["midFinishProvisioning"],
             plistlib.dumps(
                 {
@@ -86,47 +87,53 @@ class ProvisioningSession:
             extra_headers,
         )
 
-        plist = plistlib.loads(end_provisioning_plist)
-        spim_response = plist["Response"]
-        _check_status(spim_response)
+        spim_response = _response(_FINISH, end_provisioning_plist)
 
         # scope ulong routingInformation;
         # routingInformation = to!ulong(spimResponse["X-Apple-I-MD-RINFO"])
-        persistent_token_metadata = base64.b64decode(spim_response["ptm"])
-        trust_key = base64.b64decode(spim_response["tk"])
+        # Everything is read and checked before the emulator is touched: a damaged answer then
+        # leaves it unprovisioned, and the next attempt starts over instead of half-provisioned.
+        persistent_token_metadata = _blob(_FINISH, spim_response, "ptm")
+        trust_key = _blob(_FINISH, spim_response, "tk")
+        routing_information = _routing(_FINISH, spim_response)
 
         await self._adi.end_provisioning(cpim.session, persistent_token_metadata, trust_key)
 
-        routing_information = spim_response.get("X-Apple-I-MD-RINFO")
         # Routing updates are an optional async capability of an ADI implementation.
         set_idms_routing = getattr(self._adi, "set_idms_routing", None)
         if routing_information is not None and set_idms_routing is not None:
-            await set_idms_routing(int(routing_information))
+            await set_idms_routing(routing_information)
 
     async def request_otp(self) -> OneTimePassword:
         return await self._adi.request_otp()
 
     async def _get_urls(self) -> UrlBag:
+        # Kept for the life of the session, as released anisette 1.2.4 did: a retry after a
+        # failed start or finish then needs no second lookup. Only checked URLs are kept.
         if self._url_bag is not None:
             return self._url_bag
 
-        content = await self._get("https://gsa.apple.com/grandslam/GsService2/lookup")
-        plist = plistlib.loads(content)
+        content = await self._get(_LOOKUP, "https://gsa.apple.com/grandslam/GsService2/lookup")
+        plist = _plist(_LOOKUP, content)
+        urls = _field(_LOOKUP, plist, "urls", dict)
 
-        return {
-            "midStartProvisioning": plist["urls"]["midStartProvisioning"],
-            "midFinishProvisioning": plist["urls"]["midFinishProvisioning"],
+        self._url_bag = {
+            "midStartProvisioning": _apple_url(urls, "midStartProvisioning"),
+            "midFinishProvisioning": _apple_url(urls, "midFinishProvisioning"),
         }
+        return self._url_bag
 
-    async def _get(self, url: str, extra_headers: dict[str, str] | None = None) -> bytes:
+    async def _get(self, step: str, url: str, extra_headers: dict[str, str] | None = None) -> bytes:
         return await self._request(
+            step,
             "GET",
             url,
             extra_headers or {},
         )
 
-    async def _post(self, url: str, data: str, extra_headers: dict[str, str] | None = None) -> bytes:
+    async def _post(self, step: str, url: str, data: str, extra_headers: dict[str, str] | None = None) -> bytes:
         return await self._request(
+            step,
             "POST",
             url,
             extra_headers or {},
@@ -135,14 +142,24 @@ class ProvisioningSession:
 
     async def _request(
         self,
+        step: str,
         method: str,
         url: str,
         extra_headers: dict[str, str],
         data: str | None = None,
     ) -> bytes:
         headers = self._base_headers | extra_headers
-        response = await self._http.request(method, url, content=data, headers=headers, timeout=5.0)
-        response.raise_for_status()
+        # httpx error texts carry the URL and the request; only the class name is passed on.
+        try:
+            response = await self._http.request(method, url, content=data, headers=headers, timeout=5.0)
+        except httpx.TimeoutException as err:
+            raise _error(step, f"Apple did not answer in time ({type(err).__name__})") from None
+        except httpx.HTTPError as err:
+            raise _error(step, f"the request to Apple failed ({type(err).__name__})") from None
+        if response.is_redirect:
+            raise _error(step, f"Apple answered with a redirect (HTTP {response.status_code})")
+        if not response.is_success:
+            raise _error(step, f"Apple answered with HTTP {response.status_code}")
         return response.content
 
     @property
@@ -167,11 +184,111 @@ class ProvisioningSession:
 
 
 class ProvisioningError(RuntimeError):
-    """Apple refused provisioning; message contains only its numeric status."""
+    """Provisioning failed because of Apple's answer or the network.
+
+    The message names the step and the problem in fixed words, plus at most an HTTP status,
+    Apple's numeric error code or a field name. Callers show it to the user and log it, while
+    Apple's answers can carry identifiers and secrets, so no value from an answer and nothing
+    from the request may ever be put into it.
+    """
 
 
-def _check_status(response: dict) -> None:
-    status = response.get("Status", {})
-    if status.get("ec", 0) != 0:
-        # Codes only: arbitrary response text can contain identifiers and secrets.
-        raise ProvisioningError(f"Apple rejected macOS Anisette provisioning (code {status.get('ec')})")
+_LOOKUP = "Looking up the provisioning URLs"
+_START = "Starting provisioning"
+_FINISH = "Finishing provisioning"
+
+# The emulator copies spim, ptm and tk into a scratch area of about 256 KiB and does no bounds
+# checks of its own. These are small blobs (their real size was not measured here), so 32 KiB
+# leaves them ample room and keeps a damaged or hostile answer far away from that limit.
+_MAX_BLOB_SIZE = 32 * 1024
+
+# The two provisioning URLs come from the lookup answer. The host has to be apple.com or a name
+# under it, in the lower-case form httpx connects to, and made only of letters, digits and hyphens.
+_APPLE_HOST = re.compile(r"(?:[a-z0-9-]+\.)*apple\.com")
+
+
+def _error(step: str, problem: str) -> ProvisioningError:
+    return ProvisioningError(f"{step} failed: {problem}")
+
+
+def _plist(step: str, content: bytes) -> dict:
+    try:
+        plist = plistlib.loads(content)
+    except Exception:  # noqa: BLE001  # the parser's errors on arbitrary bytes are no closed set
+        raise _error(step, "Apple's answer is not a property list") from None
+    if not isinstance(plist, dict):
+        raise _error(step, "Apple's answer is not a dictionary")
+    return plist
+
+
+def _field(step: str, mapping: dict, key: str, kind: type) -> Any:
+    value = mapping.get(key)
+    if value is None:
+        raise _error(step, f"Apple's answer has no '{key}'")
+    if not isinstance(value, kind):
+        raise _error(step, f"'{key}' in Apple's answer has the wrong type")
+    return value
+
+
+def _response(step: str, content: bytes) -> dict:
+    response = _field(step, _plist(step, content), "Response", dict)
+    _check_status(response, step)
+    return response
+
+
+def _blob(step: str, response: dict, key: str) -> bytes:
+    value = _field(step, response, key, str)
+    try:
+        blob = base64.b64decode(value, validate=True)
+    except ValueError:  # binascii.Error, or a string that is not ASCII
+        raise _error(step, f"'{key}' in Apple's answer is not valid base64") from None
+    if not blob:
+        raise _error(step, f"'{key}' in Apple's answer is empty")
+    if len(blob) > _MAX_BLOB_SIZE:
+        raise _error(step, f"'{key}' in Apple's answer is larger than {_MAX_BLOB_SIZE} bytes")
+    return blob
+
+
+def _routing(step: str, response: dict) -> int | None:
+    key = "X-Apple-I-MD-RINFO"
+    value = response.get(key)
+    if value is None:
+        return None
+    # Decimal digits only (int() would also take signs, spaces and underscores), at most the 20
+    # of 2**64, and in the range macos.py accepts when it restores a saved state.
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 20:
+        value = int(value)
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < 1 << 64:
+        raise _error(step, f"'{key}' in Apple's answer is not a valid routing number")
+    return value
+
+
+def _apple_url(urls: dict, key: str) -> str:
+    url = _field(_LOOKUP, urls, key, str)
+    try:
+        # Checked with the parser the client uses, so the host checked is the host contacted.
+        parsed = httpx.URL(url)
+    except Exception:  # noqa: BLE001  # httpx.InvalidURL and errors from IDNA encoding
+        raise _error(_LOOKUP, f"'{key}' in Apple's answer is not a valid URL") from None
+    if parsed.scheme != "https" or parsed.userinfo or not _APPLE_HOST.fullmatch(parsed.host):
+        raise _error(_LOOKUP, f"'{key}' in Apple's answer is not an https URL on an Apple host")
+    return url
+
+
+def _check_status(response: dict, step: str = "Provisioning") -> None:
+    status = response.get("Status")
+    if status is None:
+        return
+    if not isinstance(status, dict):
+        raise _error(step, "'Status' in Apple's answer has the wrong type")
+    code = status.get("ec")
+    if code is None:
+        return
+    # Codes only: arbitrary response text can contain identifiers and secrets. True, False and
+    # floats are no codes, and a number past 64 bits would put arbitrary digits into the text.
+    if not isinstance(code, int) or isinstance(code, bool):
+        raise _error(step, "Apple answered with a non-numeric status")
+    if not -(1 << 63) <= code < 1 << 64:
+        raise _error(step, "Apple answered with a status out of range")
+    if code != 0:
+        raise _error(step, f"Apple rejected it (code {code})")
