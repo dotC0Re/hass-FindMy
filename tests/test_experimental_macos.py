@@ -3,20 +3,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import hashlib
+import importlib
 import importlib.metadata
 import json
+import logging
+import os
 import plistlib
+import stat
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 from findmy import LoginState
+from findmy.util.http import HttpResponse
 from homeassistant import requirements as ha_requirements
 from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
+from homeassistant.util import package as pkg_util
+from packaging.requirements import Requirement
 
 from custom_components.findmy import account as account_module
 from custom_components.findmy import config_flow
@@ -35,11 +43,19 @@ def network_guard(monkeypatch):
 
 
 _emulator_installed = mac.emulator_installed
+_emulator_import_failure = mac.emulator_import_failure
 
 
 @pytest.fixture(autouse=True)
 def emulator_missing(monkeypatch):
     monkeypatch.setattr(mac, "emulator_installed", lambda: False)
+
+
+@pytest.fixture(autouse=True)
+def emulator_importable(monkeypatch):
+    # The emulator is never installed in this environment; tests of a failing import
+    # replace this again.
+    monkeypatch.setattr(mac, "emulator_import_failure", lambda: None)
 
 
 @pytest.fixture
@@ -59,7 +75,9 @@ def emulator(monkeypatch):
     def create(*, binary, host_uuid):
         daemon = MagicMock()
         daemon.host_uuid = host_uuid
-        daemon.stubs.files = {"/adi.pb": bytearray(b"provisioning-secret")}
+        # A new daemon starts without files, as the real one does: whatever a restored
+        # daemon holds was put there by the restore.
+        daemon.stubs.files = {}
         daemon.is_machine_provisioned.return_value = True
         daemon.request_otp.return_value = (b"machine-id", b"otp")
         instances.append(daemon)
@@ -69,17 +87,126 @@ def emulator(monkeypatch):
     return instances
 
 
+@pytest.fixture
+def ha_installer(hass, monkeypatch, binary):
+    """Home Assistant's real requirements manager, with the uv runs replaced.
+
+    `runs` lists the requirements of each run in order. Set `fail` to the requirements that
+    fail to install.
+    """
+    hass.config.skip_pip = False
+    monkeypatch.setattr(mac, "binary_path", lambda _: binary)
+    state = SimpleNamespace(runs=[], fail=set())
+
+    def install(requirements, _kwargs):
+        state.runs.append(list(requirements))
+        failed = {req for req in requirements if req in state.fail}
+        return set(requirements) - failed, failed
+
+    monkeypatch.setattr(ha_requirements, "_install_requirements_if_missing", install)
+    return state
+
+
+def _manager(hass):
+    return ha_requirements._async_get_manager(hass)
+
+
+# --- The requirement ---------------------------------------------------------------------
+
+
+def test_requirement_pins_archive_hash_and_parses_like_home_assistant_does():
+    requirement = Requirement(mac.MACOS_REQUIREMENT)
+    assert requirement.name == "macos-adi-emulator"
+    assert requirement.url == (
+        f"{mac._EMULATOR_ARCHIVE}#sha256={mac._EMULATOR_ARCHIVE_SHA256}"
+        "&subdirectory=macOS-ADI-emulator"
+    )
+    assert len(mac._EMULATOR_ARCHIVE_SHA256) == 64
+    int(mac._EMULATOR_ARCHIVE_SHA256, 16)
+    # Home Assistant parses it, and never takes a URL requirement as installed.
+    parsed = pkg_util.parse_requirement_safe(mac.MACOS_REQUIREMENT)
+    assert parsed is not None
+    assert parsed.name == "macos-adi-emulator"
+    assert not pkg_util.is_installed(mac.MACOS_REQUIREMENT)
+    # uv records the URL without the fragment in direct_url.json; that is what is compared.
+    assert "#" not in mac._EMULATOR_ARCHIVE
+    unicorn = Requirement(mac._UNICORN_REQUIREMENT)
+    assert (unicorn.name, str(unicorn.specifier)) == ("unicorn", "==2.1.4")
+
+
+# --- The binary --------------------------------------------------------------------------
+
+
 def test_binary_rejects_missing_wrong_and_large_files_before_emulation(tmp_path):
     path = tmp_path / "CoreADI.x86_64"
-    with pytest.raises(mac.MacOSBackendError, match="Place the supported"):
+    with pytest.raises(mac.MacOSBinaryError, match="Place the supported"):
         mac.validate_binary(path)
     path.write_bytes(b"wrong")
-    with pytest.raises(mac.MacOSBackendError, match="unsupported SHA-256"):
+    with pytest.raises(mac.MacOSBinaryError, match="unsupported SHA-256"):
         mac.validate_binary(path)
     with path.open("wb") as file:
         file.truncate(33 * 1024 * 1024)
-    with pytest.raises(mac.MacOSBackendError, match="too large"):
+    with pytest.raises(mac.MacOSBinaryError, match="too large"):
         mac.validate_binary(path)
+
+
+def test_binary_is_opened_once_and_hashed_from_the_bytes_that_were_size_checked(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "CoreADI.x86_64"
+    path.write_bytes(b"x" * 64)
+    monkeypatch.setattr(mac, "_MAX_BINARY_SIZE", 16)
+    real_fstat = os.fstat
+    opened = []
+    real_open = os.open
+
+    def counting_open(*args, **kwargs):
+        opened.append(args[0])
+        return real_open(*args, **kwargs)
+
+    def lying_fstat(fd):
+        # A file that claims to be small (or grows after the check) is still read only up
+        # to the limit plus one byte.
+        result = real_fstat(fd)
+        return os.stat_result((result.st_mode, *([0] * 5), 0, *([0] * 3)))
+
+    monkeypatch.setattr(mac.os, "open", counting_open)
+    monkeypatch.setattr(mac.os, "fstat", lying_fstat)
+    with pytest.raises(mac.MacOSBinaryError, match="too large"):
+        mac.validate_binary(path)
+    assert opened == [path]
+
+    # Exactly at the limit, the hash decides.
+    path.write_bytes(b"y" * 16)
+    monkeypatch.setattr(mac, "BINARY_SHA256", hashlib.sha256(b"y" * 16).hexdigest())
+    mac.validate_binary(path)
+
+
+def test_binary_must_be_a_regular_file(tmp_path, monkeypatch):
+    with pytest.raises(mac.MacOSBinaryError):
+        mac.validate_binary(tmp_path)  # a directory
+    path = tmp_path / "CoreADI.x86_64"
+    path.write_bytes(b"data")
+    real_fstat = os.fstat
+
+    def character_device(fd):
+        result = real_fstat(fd)
+        return os.stat_result((stat.S_IFCHR | 0o644, *tuple(result)[1:10]))
+
+    monkeypatch.setattr(mac.os, "fstat", character_device)
+    with pytest.raises(mac.MacOSBinaryError, match="not a regular file"):
+        mac.validate_binary(path)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a POSIX FIFO")
+def test_binary_check_does_not_block_on_a_fifo(tmp_path):
+    path = tmp_path / "CoreADI.x86_64"
+    os.mkfifo(path)  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(mac.MacOSBinaryError, match="not a regular file"):
+        mac.validate_binary(path)
+
+
+# --- The emulator preflight --------------------------------------------------------------
 
 
 @pytest.mark.parametrize("provider", ["aniLocal", "aniRemote", mac.MACOS_TYPE])
@@ -95,19 +222,25 @@ async def test_only_experimental_restore_installs_emulator(hass, monkeypatch, bi
     await account_module.async_local_anisette_libs(hass, {"anisette": {"type": provider}})
 
     if provider == mac.MACOS_TYPE:
-        install.assert_awaited_once_with(hass, "findmy", [mac.MACOS_REQUIREMENT], is_built_in=False)
+        assert install.await_args_list == [
+            ((hass, "findmy", [mac.MACOS_REQUIREMENT]), {"is_built_in": False}),
+            ((hass, "findmy", [mac._UNICORN_REQUIREMENT]), {"is_built_in": False}),
+        ]
     else:
         install.assert_not_called()
 
 
-async def test_installed_emulator_skips_the_installer(hass, monkeypatch, binary):
+async def test_installed_emulator_skips_the_installer_but_is_imported(hass, monkeypatch, binary):
     hass.config.skip_pip = False
     install = AsyncMock()
+    imported = MagicMock(return_value=None)
     monkeypatch.setattr(mac, "async_process_requirements", install)
     monkeypatch.setattr(mac, "binary_path", lambda _: binary)
     monkeypatch.setattr(mac, "emulator_installed", lambda: True)
+    monkeypatch.setattr(mac, "emulator_import_failure", imported)
     assert await mac.async_ensure_binary(hass) == binary
     install.assert_not_called()
+    imported.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -134,34 +267,49 @@ def test_emulator_counts_as_installed_only_from_the_pinned_archive(
     assert _emulator_installed() is expected
 
 
+def test_import_check_reports_only_the_type_of_the_failure(monkeypatch):
+    def missing(name):
+        assert name == "macos_adi_emulator.adi"
+        msg = "No module named 'macos_adi_emulator' at /secret/path"
+        raise ModuleNotFoundError(msg)
+
+    monkeypatch.setattr(importlib, "import_module", missing)
+    assert _emulator_import_failure() == "ModuleNotFoundError"
+    monkeypatch.setattr(importlib, "import_module", lambda _name: SimpleNamespace())
+    assert _emulator_import_failure() == "AttributeError"
+    monkeypatch.setattr(importlib, "import_module", lambda _name: SimpleNamespace(Adid=object))
+    assert _emulator_import_failure() is None
+
+
 async def test_missing_binary_does_not_install_emulator(hass, monkeypatch):
     hass.config.skip_pip = False
     install = AsyncMock()
     monkeypatch.setattr(mac, "async_process_requirements", install)
-    with pytest.raises(mac.MacOSBackendError, match="Place the supported"):
+    with pytest.raises(mac.MacOSBinaryError, match="Place the supported"):
         await mac.async_ensure_binary(hass)
     install.assert_not_called()
 
 
-async def test_emulator_install_failure_retries_account_restore(hass, monkeypatch, binary):
-    hass.config.skip_pip = False
+@pytest.mark.parametrize("switch", ["skip_pip", "skip_pip_packages"])
+async def test_installing_switched_off_and_emulator_missing_is_an_emulator_error(
+    hass, monkeypatch, binary, switch
+):
+    if switch == "skip_pip":
+        hass.config.skip_pip = True
+    else:
+        hass.config.skip_pip = False
+        hass.config.skip_pip_packages = ["macos-adi-emulator"]
+    install = AsyncMock()
+    monkeypatch.setattr(mac, "async_process_requirements", install)
     monkeypatch.setattr(mac, "binary_path", lambda _: binary)
-    # Keep HA's real requirements manager, including its failed-install cache.
-    install = MagicMock(
-        side_effect=[
-            (set(), {mac.MACOS_REQUIREMENT}),
-            ({mac.MACOS_REQUIREMENT}, set()),
-        ],
-    )
-    monkeypatch.setattr(ha_requirements, "_install_requirements_if_missing", install)
-    data = {"anisette": {"type": mac.MACOS_TYPE}}
-    with pytest.raises(ConfigEntryNotReady, match="Could not install the optional"):
-        await account_module.async_local_anisette_libs(hass, data)
-    assert await account_module.async_local_anisette_libs(hass, data) == binary
-    assert install.call_count == 2
+    monkeypatch.setattr(mac, "emulator_import_failure", lambda: "ModuleNotFoundError")
+    with pytest.raises(mac.MacOSEmulatorError, match=r"not installed.*not to install"):
+        await mac.async_ensure_binary(hass)
+    install.assert_not_called()
 
 
-async def test_experimental_backend_respects_skip_pip(hass, monkeypatch, binary):
+async def test_installing_switched_off_accepts_an_importable_emulator(hass, monkeypatch, binary):
+    # Installed by hand, which the documentation describes for --skip-pip.
     hass.config.skip_pip = True
     install = AsyncMock()
     monkeypatch.setattr(mac, "async_process_requirements", install)
@@ -170,11 +318,185 @@ async def test_experimental_backend_respects_skip_pip(hass, monkeypatch, binary)
     install.assert_not_called()
 
 
+async def test_installing_switched_off_and_import_failing_names_the_case(hass, monkeypatch, binary):
+    hass.config.skip_pip = True
+    install = AsyncMock()
+    monkeypatch.setattr(mac, "async_process_requirements", install)
+    monkeypatch.setattr(mac, "binary_path", lambda _: binary)
+    monkeypatch.setattr(mac, "emulator_installed", lambda: True)
+    monkeypatch.setattr(mac, "emulator_import_failure", lambda: "ImportError")
+    with pytest.raises(
+        mac.MacOSEmulatorError, match=r"installed but cannot be imported \(ImportError\).*not to"
+    ):
+        await mac.async_ensure_binary(hass)
+    install.assert_not_called()
+
+
+@pytest.mark.parametrize("heals", [True, False])
+async def test_installed_but_unimportable_emulator_is_installed_once_more(
+    hass, monkeypatch, binary, heals
+):
+    hass.config.skip_pip = False
+    install = AsyncMock()
+    monkeypatch.setattr(mac, "async_process_requirements", install)
+    monkeypatch.setattr(mac, "binary_path", lambda _: binary)
+    monkeypatch.setattr(mac, "emulator_installed", lambda: True)
+    results = iter(["OSError", None if heals else "OSError"])
+    monkeypatch.setattr(mac, "emulator_import_failure", lambda: next(results))
+    if heals:
+        assert await mac.async_ensure_binary(hass) == binary
+    else:
+        with pytest.raises(mac.MacOSEmulatorError, match=r"cannot be imported \(OSError\)"):
+            await mac.async_ensure_binary(hass)
+    assert [call.args[2] for call in install.await_args_list] == [
+        [mac.MACOS_REQUIREMENT],
+        [mac._UNICORN_REQUIREMENT],
+    ]
+
+
+async def test_fresh_install_that_cannot_be_imported_is_not_retried(hass, monkeypatch, binary):
+    hass.config.skip_pip = False
+    install = AsyncMock()
+    monkeypatch.setattr(mac, "async_process_requirements", install)
+    monkeypatch.setattr(mac, "binary_path", lambda _: binary)
+    monkeypatch.setattr(mac, "emulator_import_failure", lambda: "ImportError")
+    data = {"anisette": {"type": mac.MACOS_TYPE}}
+    with pytest.raises(ConfigEntryError, match=r"cannot be imported \(ImportError\)"):
+        await account_module.async_local_anisette_libs(hass, data)
+    assert install.await_count == 2  # the emulator, then the unicorn pin
+
+
+async def test_emulator_install_failure_retries_account_restore(hass, ha_installer, binary):
+    # Keep HA's real requirements manager, including its failed-install cache.
+    ha_installer.fail = {mac.MACOS_REQUIREMENT}
+    data = {"anisette": {"type": mac.MACOS_TYPE}}
+    with pytest.raises(ConfigEntryNotReady, match="Could not install the optional"):
+        await account_module.async_local_anisette_libs(hass, data)
+    ha_installer.fail = set()
+    assert await account_module.async_local_anisette_libs(hass, data) == binary
+    assert ha_installer.runs == [
+        [mac.MACOS_REQUIREMENT],
+        [mac.MACOS_REQUIREMENT],
+        [mac._UNICORN_REQUIREMENT],
+    ]
+
+
+async def test_failed_install_forgets_only_its_own_requirement(hass, ha_installer):
+    _manager(hass).install_failure_history.add("other-integration==1.0")
+    ha_installer.fail = {mac.MACOS_REQUIREMENT}
+    with pytest.raises(mac.MacOSRequirementsError):
+        await mac.async_ensure_binary(hass)
+    assert _manager(hass).install_failure_history == {"other-integration==1.0"}
+
+
+async def test_failed_installs_are_bounded_per_run(hass, ha_installer):
+    ha_installer.fail = {mac.MACOS_REQUIREMENT}
+    data = {"anisette": {"type": mac.MACOS_TYPE}}
+    for _ in range(mac._MAX_FAILED_INSTALLS - 1):
+        with pytest.raises(ConfigEntryNotReady, match="Could not install"):
+            await account_module.async_local_anisette_libs(hass, data)
+    with pytest.raises(ConfigEntryError, match="restarts"):
+        await account_module.async_local_anisette_libs(hass, data)
+    # The installer is not run again in this run of Home Assistant.
+    with pytest.raises(mac.MacOSEmulatorError, match="restarts"):
+        await mac.async_ensure_binary(hass)
+    assert len(ha_installer.runs) == mac._MAX_FAILED_INSTALLS
+    # Home Assistant's own refusal stays as well until it restarts.
+    assert mac.MACOS_REQUIREMENT in _manager(hass).install_failure_history
+
+
+async def test_changed_home_assistant_forgets_nothing_and_reaches_the_bound(
+    hass, ha_installer, monkeypatch, caplog
+):
+    # Without the manager's key nothing can be forgotten: neither another integration's
+    # failure nor this one's. Home Assistant then refuses at once until the bound is reached.
+    monkeypatch.delattr(ha_requirements, "DATA_REQUIREMENTS_MANAGER")
+    _manager(hass).install_failure_history.add("other-integration==1.0")
+    ha_installer.fail = {mac.MACOS_REQUIREMENT}
+    with caplog.at_level(logging.WARNING), pytest.raises(mac.MacOSRequirementsError):
+        await mac.async_ensure_binary(hass)
+    assert "Cannot reset" in caplog.text
+    with pytest.raises(mac.MacOSRequirementsError):
+        await mac.async_ensure_binary(hass)
+    with pytest.raises(mac.MacOSEmulatorError, match="restarts"):
+        await mac.async_ensure_binary(hass)
+    assert ha_installer.runs == [[mac.MACOS_REQUIREMENT]]
+    assert "other-integration==1.0" in _manager(hass).install_failure_history
+
+
+async def test_concurrent_setups_run_a_failing_installer_once(hass, ha_installer):
+    ha_installer.fail = {mac.MACOS_REQUIREMENT}
+    results = await asyncio.gather(
+        mac.async_ensure_binary(hass), mac.async_ensure_binary(hass), return_exceptions=True
+    )
+    assert all(isinstance(result, mac.MacOSRequirementsError) for result in results)
+    assert ha_installer.runs == [[mac.MACOS_REQUIREMENT]]
+
+
+async def test_concurrent_setups_install_once(hass, ha_installer, monkeypatch, binary):
+    installed = []
+    monkeypatch.setattr(mac, "emulator_installed", lambda: bool(installed))
+    original = ha_requirements._install_requirements_if_missing
+
+    def install(requirements, kwargs):
+        installed.append(requirements)
+        return original(requirements, kwargs)
+
+    monkeypatch.setattr(ha_requirements, "_install_requirements_if_missing", install)
+    assert await asyncio.gather(mac.async_ensure_binary(hass), mac.async_ensure_binary(hass)) == [
+        binary,
+        binary,
+    ]
+    assert ha_installer.runs == [[mac.MACOS_REQUIREMENT], [mac._UNICORN_REQUIREMENT]]
+
+
+async def test_unicorn_pin_follows_every_emulator_install(hass, ha_installer):
+    # The pin was installed earlier in this run, then the emulator's install failed. The
+    # emulator's next install may upgrade unicorn, so the pin must run again after it.
+    ha_installer.fail = {mac.MACOS_REQUIREMENT}
+    _manager(hass).is_installed_cache.add(mac._UNICORN_REQUIREMENT)
+    with pytest.raises(mac.MacOSRequirementsError):
+        await mac.async_ensure_binary(hass)
+    ha_installer.fail = set()
+    await mac.async_ensure_binary(hass)
+    assert ha_installer.runs == [
+        [mac.MACOS_REQUIREMENT],
+        [mac.MACOS_REQUIREMENT],
+        [mac._UNICORN_REQUIREMENT],
+    ]
+
+
+async def test_failing_unicorn_pin_does_not_block_the_backend(hass, ha_installer, caplog):
+    ha_installer.fail = {mac._UNICORN_REQUIREMENT}
+    with caplog.at_level(logging.WARNING):
+        await mac.async_ensure_binary(hass)
+    assert "unicorn==2.1.4" in caplog.text
+    assert mac._UNICORN_REQUIREMENT not in _manager(hass).install_failure_history
+
+
+async def test_runtime_validates_mac_binary_and_never_downloads_android_bundle(hass, monkeypatch):
+    ensure = AsyncMock(return_value=mac.binary_path(hass))
+    legacy = AsyncMock(side_effect=AssertionError("must not use Android bundle"))
+    monkeypatch.setattr(account_module, "async_ensure_binary", ensure)
+    monkeypatch.setattr(account_module, "async_ensure_anisette_libs", legacy)
+    data = {"anisette": {"type": mac.MACOS_TYPE}}
+    assert await account_module.async_local_anisette_libs(hass, data) == mac.binary_path(hass)
+    ensure.side_effect = mac.MacOSBackendError("missing binary")
+    with pytest.raises(ConfigEntryError, match="missing binary"):
+        await account_module.async_local_anisette_libs(hass, data)
+    legacy.assert_not_called()
+
+
+# --- The provider ------------------------------------------------------------------------
+
+
 async def test_roundtrip_keeps_device_daemon_files_host_uuid_and_routing(binary, emulator):
     provider = mac.MacOSAnisetteProvider(binary)
     assert provider._session is not None
     provider._session.provision = AsyncMock(side_effect=AssertionError("must not provision"))
     await provider._adi.set_idms_routing(50660608)
+    # What the provisioning leaves in the emulated daemon's file system.
+    emulator[0].stubs.files["/adi.pb"] = bytearray(b"provisioning-secret")
     before = await provider.get_headers("ignored", "ignored")
     stored = provider.to_json()
     original = copy.deepcopy(stored)
@@ -187,23 +509,207 @@ async def test_roundtrip_keeps_device_daemon_files_host_uuid_and_routing(binary,
         assert before[key] == after[key]
     assert after["X-Apple-I-MD-RINFO"] == "50660608"
     assert emulator[0].host_uuid == emulator[1].host_uuid
-    assert emulator[1].stubs.files["/adi.pb"] == b"provisioning-secret"
+    assert emulator[1].stubs.files == {"/adi.pb": b"provisioning-secret"}
     await provider.close()
     await restored.close()
 
 
-async def test_corrupt_state_does_not_create_a_replacement_device(binary, emulator):
+def _damage(state, key, value):
+    state = copy.deepcopy(state)
+    if key.startswith("adi."):
+        adi = json.loads(base64.b64decode(state["adi_pb"]))
+        adi[key.removeprefix("adi.")] = value
+        state["adi_pb"] = base64.b64encode(json.dumps(adi).encode()).decode()
+    elif key.startswith("device."):
+        if value is KeyError:
+            del state["device"][key.removeprefix("device.")]
+        else:
+            state["device"][key.removeprefix("device.")] = value
+    elif value is KeyError:
+        del state[key]
+    else:
+        state[key] = value
+    return state
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("type", "aniLocal", "Unsupported"),
+        ("version", 2, "Unsupported"),
+        ("device", "not-a-mapping", "Incomplete saved"),
+        ("device", ["list"], "Incomplete saved"),
+        ("device", KeyError, "Incomplete saved"),
+        ("device.UUID", KeyError, "Incomplete saved"),
+        ("device.serial", "", "Incomplete saved"),
+        ("device.identifier", 7, "Incomplete saved"),
+        ("adi_pb", KeyError, "Invalid saved macOS ADI"),
+        ("adi_pb", None, "Invalid saved macOS ADI"),
+        ("adi_pb", "not base64!", "Invalid saved macOS ADI"),
+        ("adi_pb", base64.b64encode(b'{"provider":"android"}').decode(), "Invalid saved"),
+        ("adi_pb", base64.b64encode(b"\xff not json").decode(), "Invalid saved macOS ADI"),
+        ("adi_pb", base64.b64encode(b"[]").decode(), "Invalid saved macOS ADI"),
+        ("adi.identifier", "another-device", "Invalid saved macOS ADI"),
+        ("adi.version", 2, "Invalid saved macOS ADI"),
+        ("adi.host_uuid", "abcd", "Invalid saved macOS ADI"),
+        ("adi.host_uuid", "zz" * 16, "Invalid saved macOS ADI"),
+        ("adi.host_uuid", None, "Invalid saved macOS ADI"),
+        ("adi.files", [], "Invalid saved macOS ADI"),
+        ("adi.files", {"/adi.pb": "not base64!"}, "Invalid saved macOS ADI"),
+        ("adi.files", {"/adi.pb": 7}, "Invalid saved macOS ADI"),
+        ("adi.routing_information", True, "Invalid saved macOS ADI"),
+        ("adi.routing_information", -1, "Invalid saved macOS ADI"),
+        ("adi.routing_information", "17106176", "Invalid saved macOS ADI"),
+    ],
+)
+async def test_damaged_state_is_a_state_error_and_starts_no_emulator(
+    binary, emulator, key, value, message
+):
+    provider = mac.MacOSAnisetteProvider(binary)
+    state = _damage(provider.to_json(), key, value)
+    await provider.close()
+    with pytest.raises(mac.MacOSStateError, match=message) as error:
+        mac.MacOSAnisetteProvider.from_json(state, binary=binary)
+    assert len(emulator) == 1
+    assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize("state", [["list"], "not-a-path-that-exists.json", 7])
+def test_saved_state_that_is_no_mapping_is_a_state_error(binary, emulator, state):
+    with pytest.raises(mac.MacOSStateError):
+        mac.MacOSAnisetteProvider.from_json(state, binary=binary)
+    assert emulator == []
+
+
+async def test_valid_state_restores_without_a_state_error(binary, emulator):
     provider = mac.MacOSAnisetteProvider(binary)
     state = provider.to_json()
-    state["adi_pb"] = base64.b64encode(b'{"provider":"android"}').decode()
-    with pytest.raises(ValueError, match="Invalid saved macOS"):
-        mac.MacOSAnisetteProvider.from_json(state, binary=binary)
-    assert len(emulator) == 1
-    del state["device"]["UUID"]
-    with pytest.raises(ValueError, match="Incomplete saved"):
-        mac.MacOSAnisetteProvider.from_json(state, binary=binary)
-    assert len(emulator) == 1
     await provider.close()
+    restored = mac.MacOSAnisetteProvider.from_json(state, binary=binary)
+    await restored.close()
+    assert len(emulator) == 2
+
+
+def test_restore_without_binary_path_is_a_binary_error(binary):
+    with pytest.raises(mac.MacOSBinaryError):
+        mac.MacOSAnisetteProvider.from_json({}, binary=None)
+    data = {"type": "account", "anisette": {"type": mac.MACOS_TYPE}}
+    with pytest.raises(mac.MacOSBinaryError):
+        mac.MacOSAppleAccount.from_json(data, anisette_libs_path=None)
+
+
+def test_emulator_that_cannot_be_imported_is_an_emulator_error(binary, monkeypatch):
+    def missing():
+        msg = "macos_adi_emulator at /secret/path"
+        raise ModuleNotFoundError(msg)
+
+    monkeypatch.setattr(macos, "_adid_class", missing)
+    with pytest.raises(mac.MacOSEmulatorError, match=r"cannot be imported \(ModuleNotFoundError\)"):
+        mac.MacOSAnisetteProvider(binary)
+
+
+@pytest.mark.parametrize("error", [ValueError, KeyError, TypeError, RuntimeError])
+async def test_emulator_that_does_not_start_is_an_emulator_error(
+    binary, emulator, monkeypatch, error
+):
+    # Also when the saved state is valid: an error of the emulator is not damaged data.
+    provider = mac.MacOSAnisetteProvider(binary)
+    state = provider.to_json()
+    await provider.close()
+
+    def broken(**_kwargs):
+        detail = "/secret/path"
+        raise error(detail)
+
+    monkeypatch.setattr(macos, "Adid", broken)
+    for attempt in (lambda: mac.MacOSAnisetteProvider(binary), lambda: _restore(state, binary)):
+        with pytest.raises(mac.MacOSEmulatorError, match="did not start") as raised:
+            attempt()
+        assert error.__name__ in str(raised.value)
+        assert "secret" not in str(raised.value)
+
+
+def _restore(state, binary):
+    return mac.MacOSAnisetteProvider.from_json(state, binary=binary)
+
+
+async def test_provider_close_never_raises_and_the_account_closes_its_sessions(
+    binary, emulator, monkeypatch, caplog
+):
+    account = mac.MacOSAppleAccount(mac.MacOSAnisetteProvider(binary))
+    await account._gsa_http._get_session()
+    await account._http._get_session()
+    sessions = [account._gsa_http._session, account._http._session]
+
+    async def boom(_self):
+        msg = "close failed with /secret/path"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(_session.ProvisioningSession, "close", boom)
+    with caplog.at_level(logging.WARNING):
+        await account.close()
+    assert all(session is not None and session.closed for session in sessions)
+    assert "ValueError" in caplog.text
+    assert "secret" not in caplog.text
+    await account._anisette.close()  # idempotent
+
+
+async def test_closed_provider_refuses_headers(binary, emulator):
+    provider = mac.MacOSAnisetteProvider(binary)
+    await provider.close()
+    with pytest.raises(mac.MacOSBackendError, match="closed"):
+        await provider.get_headers("u", "d")
+
+
+def _account_state(provider, **login):
+    return {
+        "type": "account",
+        "ids": {"uid": "u", "devid": "d"},
+        "account": {"username": None, "password": None, "info": None},
+        "login": login or {"state": LoginState.LOGGED_OUT.value, "data": {}},
+        "anisette": provider.to_json(),
+    }
+
+
+async def test_failed_account_restore_closes_the_provider(binary, emulator, monkeypatch):
+    closed = []
+    original = _session.ProvisioningSession.close
+
+    async def spy(self):
+        closed.append(self)
+        await original(self)
+
+    monkeypatch.setattr(_session.ProvisioningSession, "close", spy)
+    provider = mac.MacOSAnisetteProvider(binary)
+    data = _account_state(provider, state=99, data={})  # not a LoginState
+    await provider.close()
+    closed.clear()
+    with pytest.raises(ValueError, match="99"):
+        mac.MacOSAppleAccount.from_json(data, anisette_libs_path=binary)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert len(closed) == 1
+    assert not mac._PENDING_CLOSES
+
+
+def test_failed_account_restore_without_a_loop_marks_the_provider_closed(
+    binary, emulator, monkeypatch
+):
+    built = []
+    original = mac.MacOSAnisetteProvider.from_json
+
+    def keep(val, /, *, binary):
+        provider = original(val, binary=binary)
+        built.append(provider)
+        return provider
+
+    provider = mac.MacOSAnisetteProvider(binary)
+    data = _account_state(provider)
+    del data["ids"]
+    monkeypatch.setattr(mac.MacOSAnisetteProvider, "from_json", staticmethod(keep))
+    with pytest.raises(KeyError):
+        mac.MacOSAppleAccount.from_json(data, anisette_libs_path=binary)
+    assert built[0]._session is None
 
 
 async def test_account_restore_preserves_login_tokens_without_signing_in(binary, emulator):
@@ -220,75 +726,6 @@ async def test_account_restore_preserves_login_tokens_without_signing_in(binary,
     assert restored.login_state is LoginState.LOGGED_IN
     assert restored.to_json() == original == data
     await restored.close()
-    await account.close()
-
-
-async def test_runtime_validates_mac_binary_and_never_downloads_android_bundle(hass, monkeypatch):
-    ensure = AsyncMock(return_value=mac.binary_path(hass))
-    legacy = AsyncMock(side_effect=AssertionError("must not use Android bundle"))
-    monkeypatch.setattr(account_module, "async_ensure_binary", ensure)
-    monkeypatch.setattr(account_module, "async_ensure_anisette_libs", legacy)
-    data = {"anisette": {"type": mac.MACOS_TYPE}}
-    assert await account_module.async_local_anisette_libs(hass, data) == mac.binary_path(hass)
-    ensure.side_effect = mac.MacOSBackendError("missing binary")
-    with pytest.raises(ConfigEntryError, match="missing binary"):
-        await account_module.async_local_anisette_libs(hass, data)
-    legacy.assert_not_called()
-
-
-@pytest.mark.parametrize("au", [None, "secondaryAuth", "trustedDeviceSecondaryAuth"])
-async def test_gsa_shares_provider_identity_and_normalizes_only_missing_2fa(au):
-    provider = MagicMock()
-    provider.close = AsyncMock()
-    provider.client = "<Model> <Mac OS X;26.0;build> <AuthKit>"
-    provider.user_agent = "akd/1.0 test-agent"
-    cpd = {
-        "X-Apple-I-MD-LU": base64.b64encode(b"local-user").decode(),
-        "X-Mme-Device-Id": "DEVICE-UUID",
-        "X-Apple-I-MD": "one-otp",
-    }
-    provider.get_cpd = AsyncMock(return_value=cpd)
-    account = mac.MacOSAppleAccount(provider)
-    status = {"ec": 0, "hsc": 409}
-    if au:
-        status["au"] = au
-    response = SimpleNamespace(ok=True, plist=lambda: {"Response": {"Status": status}})
-    account._gsa_http.post = AsyncMock(return_value=response)
-    result = await account._gsa_request({"o": "complete"})
-    assert result["Status"]["au"] == (au or "trustedDeviceSecondaryAuth")
-    provider.get_cpd.assert_awaited_once()
-    sent = account._gsa_http.post.call_args.kwargs
-    assert plistlib.loads(sent["data"])["Request"]["cpd"] == cpd
-    assert sent["headers"]["X-MMe-Client-Info"] == provider.client
-    assert sent["headers"]["User-Agent"] == provider.user_agent
-    assert (account._uid, account._devid) == ("local-user", "device-uuid")
-    await account.close()
-
-
-async def test_mobileme_uses_provider_model_os_and_user_agent_and_accepts_zero_status():
-    provider = MagicMock()
-    provider.close = AsyncMock()
-    provider.user_agent = "akd/1.0 CFNetwork/test Darwin/test"
-    provider.get_client_info.return_value = "<matching-device> <AOSKit>"
-    provider.get_headers = AsyncMock(return_value={"X-Apple-I-MD": "otp"})
-    account = mac.MacOSAppleAccount(provider)
-    account._username = "test@example.com"
-    account._set_login_state(LoginState.AUTHENTICATED, {"adsid": "adsid", "idms_pet": "pet"})
-    response = {
-        "dsid": "123",
-        "delegates": {
-            "com.apple.mobileme": {
-                "status": 0,
-                "service-data": {"tokens": {"searchPartyToken": "token"}},
-            }
-        },
-    }
-    account._http.post = AsyncMock(return_value=SimpleNamespace(plist=lambda: response))
-    assert await account._login_mobileme() is LoginState.LOGGED_IN
-    headers = account._http.post.call_args.kwargs["headers"]
-    assert headers["X-Mme-Client-Info"] == "<matching-device> <AOSKit>"
-    assert headers["User-Agent"] == "com.apple.iCloudHelper/282 CFNetwork/test Darwin/test"
-    assert account._login_state_data["mobileme_data"]["tokens"]["searchPartyToken"] == "token"
     await account.close()
 
 
@@ -358,6 +795,281 @@ async def test_provider_failure_does_not_expose_emulator_secrets(binary, emulato
     provider._session.request_otp = AsyncMock(side_effect=RuntimeError("provisioning-secret"))
     with pytest.raises(mac.MacOSBackendError) as error:
         await provider.get_headers("ignored", "ignored")
+    assert type(error.value) is mac.MacOSBackendError  # after Apple may have been contacted
     assert "provisioning-secret" not in str(error.value)
     assert "RuntimeError" in str(error.value)
     await provider.close()
+
+
+# --- The account's answers from Apple ----------------------------------------------------
+
+
+def _mock_provider():
+    provider = MagicMock()
+    provider.close = AsyncMock()
+    provider.client = "<Model> <Mac OS X;26.0;build> <AuthKit>"
+    provider.user_agent = "akd/1.0 test-agent"
+    provider.get_client_info.return_value = "<matching-device> <AOSKit>"
+    provider.get_headers = AsyncMock(return_value={"X-Apple-I-MD": "otp"})
+    provider.get_cpd = AsyncMock(
+        return_value={
+            "X-Apple-I-MD-LU": base64.b64encode(b"local-user").decode(),
+            "X-Mme-Device-Id": "DEVICE-UUID",
+            "X-Apple-I-MD": "one-otp",
+        }
+    )
+    return provider
+
+
+def _plist_reply(body, status=200):
+    return HttpResponse(status, plistlib.dumps(body))
+
+
+@pytest.mark.parametrize("au", [None, "secondaryAuth", "trustedDeviceSecondaryAuth"])
+@pytest.mark.parametrize("hsc", [409, 200, None])
+@pytest.mark.parametrize("operation", ["init", "complete"])
+async def test_gsa_shares_provider_identity_and_normalizes_only_missing_2fa(au, hsc, operation):
+    provider = _mock_provider()
+    account = mac.MacOSAppleAccount(provider)
+    status = {"ec": 0}
+    if hsc is not None:
+        status["hsc"] = hsc
+    if au:
+        status["au"] = au
+    answer = {"Status": status, "spd": b"spd"}
+    if operation == "init":
+        answer |= {"sp": "s2k", "s": b"salt", "i": 1000, "B": b"B", "c": "cookie"}
+    account._gsa_http.post = AsyncMock(return_value=_plist_reply({"Response": answer}))
+    result = await account._gsa_request({"o": operation})
+    normalized = operation == "complete" and hsc == 409
+    assert result["Status"].get("au") == (
+        au or ("trustedDeviceSecondaryAuth" if normalized else None)
+    )
+    provider.get_cpd.assert_awaited_once()
+    sent = account._gsa_http.post.call_args.kwargs
+    assert plistlib.loads(sent["data"])["Request"]["cpd"] == await provider.get_cpd()
+    assert sent["headers"]["X-MMe-Client-Info"] == provider.client
+    assert sent["headers"]["User-Agent"] == provider.user_agent
+    assert (account._uid, account._devid) == ("local-user", "device-uuid")
+    await account.close()
+
+
+_INIT = {"Status": {"ec": 0}, "sp": "s2k", "s": b"salt", "i": 1000, "B": b"B", "c": "secret-c"}
+_COMPLETE = {"Status": {"ec": 0, "hsc": 409}, "M2": b"m2", "spd": b"secret-spd"}
+
+
+def _without(answer, key):
+    return {name: value for name, value in answer.items() if name != key}
+
+
+@pytest.mark.parametrize(
+    ("operation", "body", "field"),
+    [
+        ("init", {}, "'Response'"),
+        ("init", {"Response": ["secret"]}, "'Response'"),
+        ("init", {"Response": {}}, "'Response.Status'"),
+        ("complete", {"Response": {"Status": "secret"}}, "'Response.Status'"),
+        ("init", {"Response": {"Status": {}}}, "'Status.ec'"),
+        ("init", {"Response": {"Status": {"ec": "0"}}}, "'Status.ec'"),
+        ("init", {"Response": {"Status": {"ec": False}}}, "'Status.ec'"),
+        ("init", {"Response": {"Status": {"ec": -20101}}}, "'Status.em'"),
+        ("complete", {"Response": {"Status": {"ec": 0, "au": 7}, "spd": b"x"}}, "'Status.au'"),
+        ("init", {"Response": _without(_INIT, "sp")}, "'sp'"),
+        ("init", {"Response": _INIT | {"sp": 7}}, "'sp'"),
+        ("init", {"Response": _without(_INIT, "s")}, "'s'"),
+        ("init", {"Response": _INIT | {"s": "secret-salt"}}, "'s'"),
+        ("init", {"Response": _without(_INIT, "i")}, "'i'"),
+        ("init", {"Response": _INIT | {"i": "1000"}}, "'i'"),
+        ("init", {"Response": _INIT | {"i": 0}}, "'i'"),
+        ("init", {"Response": _INIT | {"i": True}}, "'i'"),
+        ("init", {"Response": _without(_INIT, "B")}, "'B'"),
+        ("init", {"Response": _without(_INIT, "c")}, "'c'"),
+        # A two-factor signal without the data it needs.
+        ("complete", {"Response": _without(_COMPLETE, "spd")}, "'spd'"),
+        ("complete", {"Response": _COMPLETE | {"spd": "secret-spd"}}, "'spd'"),
+    ],
+)
+async def test_damaged_gsa_answer_names_the_step_and_field_only(operation, body, field):
+    account = mac.MacOSAppleAccount(_mock_provider())
+    account._gsa_http.post = AsyncMock(return_value=_plist_reply(body))
+    try:
+        with pytest.raises(mac.UnhandledProtocolError) as error:
+            await account._gsa_request({"o": operation})
+        assert f"the GSA sign-in ({operation})" in str(error.value)
+        assert field in str(error.value)
+        assert "secret" not in str(error.value)
+    finally:
+        await account.close()
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        (HttpResponse(503, b"<html>secret</html>"), "Error response for GSA request: 503"),
+        (HttpResponse(200, b"<html><body>secret</body></html>"), "not a property list"),
+        (HttpResponse(200, b"\x00\xff secret"), "not a property list"),
+        (_plist_reply(["secret"]), "not a property list"),
+    ],
+)
+async def test_gsa_answer_that_is_no_plist_is_a_protocol_error(reply, message):
+    account = mac.MacOSAppleAccount(_mock_provider())
+    account._gsa_http.post = AsyncMock(return_value=reply)
+    try:
+        with pytest.raises(mac.UnhandledProtocolError, match=message) as error:
+            await account._gsa_request({"o": "init"})
+        assert "secret" not in str(error.value)
+        assert isinstance(error.value, config_flow._FLOW_ERRORS)
+    finally:
+        await account.close()
+
+
+def _authenticated_account():
+    account = mac.MacOSAppleAccount(_mock_provider())
+    account._username = "test@example.com"
+    account._set_login_state(LoginState.AUTHENTICATED, {"adsid": "adsid", "idms_pet": "pet"})
+    return account
+
+
+_DELEGATE = {"status": 0, "service-data": {"tokens": {"searchPartyToken": "token"}}}
+
+
+async def test_mobileme_uses_provider_model_os_and_user_agent_and_accepts_zero_status():
+    provider = _mock_provider()
+    provider.user_agent = "akd/1.0 CFNetwork/test Darwin/test"
+    account = mac.MacOSAppleAccount(provider)
+    account._username = "test@example.com"
+    account._set_login_state(LoginState.AUTHENTICATED, {"adsid": "adsid", "idms_pet": "pet"})
+    response = {"dsid": "123", "delegates": {"com.apple.mobileme": _DELEGATE}}
+    account._http.post = AsyncMock(return_value=_plist_reply(response))
+    assert await account._login_mobileme() is LoginState.LOGGED_IN
+    headers = account._http.post.call_args.kwargs["headers"]
+    assert headers["X-Mme-Client-Info"] == "<matching-device> <AOSKit>"
+    assert headers["User-Agent"] == "com.apple.iCloudHelper/282 CFNetwork/test Darwin/test"
+    assert account._login_state_data["mobileme_data"]["tokens"]["searchPartyToken"] == "token"
+    await account.close()
+
+
+_ABSENT = object()
+
+
+@pytest.mark.parametrize(
+    ("top", "delegate", "result"),
+    [
+        (_ABSENT, 0, None),
+        (0, 0, None),
+        # The released library rejects this success; the earlier override accepted the next.
+        (1, 0, "status 1: top message"),
+        (0, 5, "status 5: delegate message"),
+        (_ABSENT, 5, "status 5: delegate message"),
+        (_ABSENT, _ABSENT, "status missing: delegate message"),
+        (_ABSENT, False, "status of the wrong type"),
+        (_ABSENT, "0", "status of the wrong type"),
+        (False, 0, "status of the wrong type"),
+    ],
+)
+async def test_mobileme_succeeds_only_if_delegate_and_answer_agree(top, delegate, result):
+    mobileme = dict(_DELEGATE)
+    mobileme["status-message"] = "delegate message"
+    if delegate is _ABSENT:
+        del mobileme["status"]
+    else:
+        mobileme["status"] = delegate
+    body = {
+        "dsid": "1",
+        "status-message": "top message",
+        "delegates": {"com.apple.mobileme": mobileme},
+    }
+    if top is not _ABSENT:
+        body["status"] = top
+    account = _authenticated_account()
+    account._http.post = AsyncMock(return_value=_plist_reply(body))
+    try:
+        if result is None:
+            assert await account._login_mobileme() is LoginState.LOGGED_IN
+        else:
+            with pytest.raises(mac.UnhandledProtocolError, match=result):
+                await account._login_mobileme()
+            assert account.login_state is LoginState.AUTHENTICATED
+    finally:
+        await account.close()
+
+
+async def test_mobileme_failure_keeps_apples_message_on_one_short_line():
+    # XML cannot carry most control characters; line breaks and Unicode separators it can.
+    message = "Account\nlocked" + chr(0x2028) + "by\tApple\r\n" + "x" * 500
+    body = {"status": 5, "status-message": message}  # no delegates when all of it fails
+    account = _authenticated_account()
+    account._http.post = AsyncMock(return_value=_plist_reply(body))
+    try:
+        with pytest.raises(mac.UnhandledProtocolError) as error:
+            await account._login_mobileme()
+    finally:
+        await account.close()
+    text = str(error.value)
+    assert text.startswith("com.apple.mobileme login failed with status 5: Account locked")
+    assert text.isprintable()
+    assert len(text) < len("com.apple.mobileme login failed with status 5: ") + 201
+    assert text.endswith("…")
+
+
+@pytest.mark.parametrize(
+    ("body", "field"),
+    [
+        ({"status": 0, "dsid": "1"}, "'delegates'"),
+        ({"status": 0, "dsid": "1", "delegates": ["secret"]}, "'delegates'"),
+        ({"status": 0, "dsid": "1", "delegates": {}}, "'delegates.com.apple.mobileme'"),
+        ({"dsid": "1", "delegates": {"com.apple.mobileme": "secret"}}, "'delegates.com.apple"),
+        ({"delegates": {"com.apple.mobileme": _DELEGATE}}, "'dsid'"),
+        ({"dsid": 123, "delegates": {"com.apple.mobileme": _DELEGATE}}, "'dsid'"),
+        ({"dsid": "", "delegates": {"com.apple.mobileme": _DELEGATE}}, "'dsid'"),
+        ({"dsid": "1", "delegates": {"com.apple.mobileme": {"status": 0}}}, "service-data"),
+        (
+            {"dsid": "1", "delegates": {"com.apple.mobileme": {"status": 0, "service-data": "s"}}},
+            "service-data",
+        ),
+    ],
+)
+async def test_damaged_mobileme_answer_names_the_field_only(body, field):
+    account = _authenticated_account()
+    account._http.post = AsyncMock(return_value=_plist_reply(body))
+    try:
+        with pytest.raises(mac.UnhandledProtocolError) as error:
+            await account._login_mobileme()
+    finally:
+        await account.close()
+    assert "the MobileMe sign-in" in str(error.value)
+    assert field in str(error.value)
+    assert "secret" not in str(error.value)
+    assert isinstance(error.value, config_flow._FLOW_ERRORS)
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        (HttpResponse(401, b"<html>secret</html>"), "Error response for MobileMe login: 401"),
+        (HttpResponse(200, b"<html><body>secret</body></html>"), "not a property list"),
+    ],
+)
+async def test_mobileme_error_page_is_a_protocol_error(reply, message):
+    account = _authenticated_account()
+    account._http.post = AsyncMock(return_value=reply)
+    try:
+        with pytest.raises(mac.UnhandledProtocolError, match=message) as error:
+            await account._login_mobileme()
+    finally:
+        await account.close()
+    assert "secret" not in str(error.value)
+
+
+async def test_missing_find_my_token_still_reaches_the_flow_as_the_librarys_key_error():
+    mobileme = {"status": 0, "service-data": {"tokens": {}}}
+    body = {"dsid": "1", "delegates": {"com.apple.mobileme": mobileme}}
+    account = _authenticated_account()
+    account._http.post = AsyncMock(return_value=_plist_reply(body))
+    try:
+        assert await account._login_mobileme() is LoginState.LOGGED_IN
+        with pytest.raises(KeyError) as error:
+            await account.fetch_raw_reports([])
+    finally:
+        await account.close()
+    assert config_flow._is_missing_find_my_token(error.value)
