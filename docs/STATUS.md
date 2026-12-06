@@ -3,7 +3,7 @@
 Where the refactoring stands. The finding IDs (S1, R1, …) come from the
 [code review](CODE_REVIEW.md) and the [refactoring strategy](REFACTORING_STRATEGY.md).
 
-Last updated: 2026-12-06, after the fixes for the review of the experimental macOS backend (see "Experimental macOS backend").
+Last updated: 2026-12-06, after the second round of fixes for the review of the experimental macOS backend (see "Experimental macOS backend").
 
 ## Done
 
@@ -60,7 +60,7 @@ Last updated: 2026-12-06, after the fixes for the review of the experimental mac
 | review K-6, A-10 | Device entities never go unavailable because of a fetch: a device nothing is known about shows unknown, whatever the last refresh did. A refresh while every account waits for re-authentication keeps the data and logs at debug level instead of an error on every setup or reload. |
 | review A-7 | After a reload of a device entry the tracker starts from the local sighting stored in this run, with its attributes, address and alignment, and the battery entities show the stored local status at once. |
 | S5 (documentation) | The README says that local presence is not a security feature and why. |
-| review G15 | The manifest carries a version of the fork's own (year.month.patch, currently `2026.12.2`), so that it can be told apart from the original integration (`v0.0.1`). |
+| review G15 | The manifest carries a version of the fork's own (year.month.patch, currently `2026.12.3`), so that it can be told apart from the original integration (`v0.0.1`). |
 | — | Test suite (1,055 tests), CI for tests, hassfest and HACS validation, and a check that keeps version pins consistent. |
 
 ## Partly done
@@ -94,10 +94,13 @@ unverified.
 Reviewed on 2026-12-06 for security and reliability: [REVIEW_MACOS_BACKEND.md](REVIEW_MACOS_BACKEND.md).
 No high-severity finding; eight medium ones (E-1 to E-8). They were fixed on the same day as
 far as code can fix them; the table at the top of that document says what is done and what is
-left. Still open: the emulator runs inside the Home Assistant process (now in a thread of its
-own with a time limit per call, but without process isolation, so a fault in its native
-library would end Home Assistant), and on Home Assistant OS and Container it has to be
-installed from GitHub again after every Core update. Nothing of the backend has run against
+left. Since 2026.12.3 the emulator runs in a child process per account, so that a crash or a
+hang of it no longer reaches Home Assistant, every step writes debug lines without secrets,
+and account entries offer a diagnostics download built from an allow-list
+(`diagnostics.py`). Still open: on Home Assistant OS and Container the emulator has to be
+installed from GitHub again after every Core update (fixable only by shipping a built package,
+which depends on the licence question above), and the memory of the extra process per
+experimental account is not measured. Nothing of the backend has run against
 Apple, with the real binary or on a real Home Assistant.
 
 ## Open

@@ -165,27 +165,43 @@ _TEXT = re.compile(r"[A-Za-z0-9_.:/() +-]{0,80}")
 _OPAQUE = re.compile(r"[A-Za-z0-9+/=_-]{24,}")
 _MAX_NUMBER = 1 << 40
 _HIDDEN = "<hidden>"
+# Fields of the vendored ADI report that hold sentences: its last failure text and the kept
+# lines of the emulator process's stderr (frames of a crash, without directories). The
+# vendored module builds both from fixed words, type names, file names and numbers, so they
+# need more punctuation than a short plain value. They stay bounded, and a long run of token
+# characters with a digit in it is still taken for an identifier or a key and hidden; without
+# a digit it is a name such as STATUS_STACK_BUFFER_OVERRUN.
+_SENTENCE_KEYS = frozenset({"last_failure", "stderr_tail"})
+_SENTENCE = re.compile(r"""[A-Za-z0-9_.:;,/()<>\[\]'"!? +-]{0,400}""")
+_OPAQUE_IN_SENTENCE = re.compile(r"(?=[A-Za-z+/=_-]*[0-9])[A-Za-z0-9+/=_-]{24,}")
 
 
-def _plain_scalar(value: object) -> object:
-    """A number, a flag, nothing or a short plain text as it is; everything else is hidden."""
+def _plain_scalar(value: object, *, sentence: bool = False) -> object:
+    """A number, a flag, nothing or a short plain text as it is; everything else is hidden.
+
+    ``sentence`` is for the values of _SENTENCE_KEYS.
+    """
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
         return value if abs(value) < _MAX_NUMBER else _HIDDEN
     if isinstance(value, float):
         return round(value, 3)
-    if isinstance(value, str) and _TEXT.fullmatch(value) and not _OPAQUE.search(value):
-        return value
-    return _HIDDEN
+    if not isinstance(value, str):
+        return _HIDDEN
+    if sentence:
+        shown = _SENTENCE.fullmatch(value) and not _OPAQUE_IN_SENTENCE.search(value)
+    else:
+        shown = _TEXT.fullmatch(value) and not _OPAQUE.search(value)
+    return value if shown else _HIDDEN
 
 
-def _plain(value: object, depth: int = 0) -> object:
+def _plain(value: object, depth: int = 0, *, sentence: bool = False) -> object:
     """A copy of a report that holds only what is safe to show; the rest is hidden."""
     if isinstance(value, Mapping) and depth < _MAX_DEPTH:
         items = list(cast("Mapping[object, object]", value).items())[:_MAX_ITEMS]
         return {
-            key: _plain(item, depth + 1)
+            key: _plain(item, depth + 1, sentence=key in _SENTENCE_KEYS)
             for key, item in items
             if isinstance(key, str) and _KEY.fullmatch(key)
         }
@@ -195,8 +211,8 @@ def _plain(value: object, depth: int = 0) -> object:
         and depth < _MAX_DEPTH
     ):
         sequence = list(cast("Sequence[object]", value))[:_MAX_ITEMS]
-        return [_plain(item, depth + 1) for item in sequence]
-    return _plain_scalar(cast("object", value))
+        return [_plain(item, depth + 1, sentence=sentence) for item in sequence]
+    return _plain_scalar(cast("object", value), sentence=sentence)
 
 
 async def _macos_section(

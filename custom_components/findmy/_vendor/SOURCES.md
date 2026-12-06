@@ -30,11 +30,12 @@ The backend was contributed by myTselection in PR dotC0Re/hass-FindMy#2 (commits
 ## Local adaptations
 
 Vendored files, at the time they were taken over: private namespace; Android, remote and
-synchronous provider code omitted; the emulator is imported on first use, not when `macos.py`
-loads; explicit local binary path (no default path or environment variable) with mandatory
-SHA-256 validation and no binary download. `_device.py`, `LICENSE` and `apple-root.pem` are
-unchanged. The upstream code in `_device.py` rewrites two client-info strings of macOS 13.1
-when it loads a state; states written by this integration never carry them.
+synchronous provider code omitted; the emulator is not imported when `macos.py` loads;
+explicit local binary path (no default path or environment variable) with mandatory
+SHA-256 validation and no binary download. `LICENSE` and `apple-root.pem` are unchanged.
+The upstream code in `_device.py` rewrites two client-info strings of macOS 13.1 when it
+loads a state; states written by this integration never carry them. `_device.py` differs
+from upstream in one point: `Device` has a repr that hides its identifiers.
 
 `anisette_macos/_session.py`, after the review of 2026-12-06 (findings E-6, E-10, E-11):
 
@@ -56,23 +57,38 @@ when it loads a state; states written by this integration never carry them.
    info and have a host of `apple.com` or below it.
 7. The checked URLs are cached for the life of the session (the upstream commit checks the
    field but never sets it).
+8. Debug lines per step (HTTP status, duration, sizes, Apple's numeric status, which expected
+   fields are present by name), and the two network errors end with what to check.
 
-`anisette_macos/macos.py`, after the same review (findings E-2, E-13): the file now differs
-substantially from upstream.
+`anisette_macos/macos.py`, after the same review (findings E-2, E-12, E-13): the file is
+largely this fork's own code now; of upstream it keeps the state format and the ADI calls.
+`anisette_macos/_emulator_child.py` is new and not from upstream.
 
-1. Every emulator call, and the construction of the emulator, runs in a daemon thread owned
-   by the `MacOSADI` instance, one job at a time; the awaiting coroutine stays cancellable.
-2. Each call has a deadline (`_CALL_DEADLINE`, not measured). On the deadline, or when a
-   running call is cancelled, the emulation is asked to stop through the engine's
-   `emu_stop()`, reached defensively at `adid.harness.uc`.
-3. After a deadline, a cancellation or any error that is not a status of the emulated daemon
-   (`AdidError` with the text `adid returned <code> (...)`), the emulator is discarded. The
-   next call builds a new one from the last state known to be good, which is also the only
-   state `adi_pb` hands out.
-4. The emulator is built on first use, not in the constructor; a damaged saved state is
-   still rejected in the constructor.
-5. New: `close()`, and the errors `EmulatorError`, `EmulatorTimeoutError`,
-   `EmulatorBusyError`, `EmulatorClosedError`.
+1. The emulator runs in a child process per `MacOSADI` instance, started from
+   `sys.executable -I _emulator_child.py` on first use. This process never imports the
+   emulator. The two talk over the child's standard input and output in length-prefixed
+   JSON (no pickle, 4 MiB per message); the saved daemon files, the host UUID and the call
+   arguments travel there, never on the command line or in the environment. The child gets
+   a reduced environment and this process's `sys.path`.
+2. One call at a time, each with a deadline (`_CALL_DEADLINE`, not measured); the awaiting
+   coroutine stays cancellable. On the deadline, a cancellation during a call or `close()`
+   the process is killed, also while the emulated daemon boots. The child ends itself when
+   its pipe closes or a job runs far past the deadline.
+3. After a deadline, a cancellation, a crash or any error that is not a status of the
+   emulated daemon (`AdidError` with the text `adid returned <code> (...)`, passed on as
+   `EmulatorStatusError`), the emulator is discarded. The next call starts a new one from
+   the last state known to be good, which is also the only state `adi_pb` hands out.
+4. The child reads the binary once, checks its SHA-256 and gives the emulator a private copy
+   of exactly those bytes; the copy is removed after the boot.
+5. Errors of the child are reported by exception type and source position, never by their
+   message; of its stderr only lines of fixed formats are kept (crash frames, its own lines).
+6. New: `close()`, `diagnostics()`, `emulator_import_check()` and `emulator_import_failure()`
+   (an import of the emulator in a child process), and the errors `EmulatorError`,
+   `EmulatorTimeoutError`, `EmulatorBusyError`, `EmulatorClosedError`, `EmulatorStartError`,
+   `EmulatorFaultError`, `EmulatorCrashedError`, `EmulatorProtocolError`,
+   `EmulatorStatusError`.
+7. `_IN_PROCESS_EMULATOR_FOR_TESTS` is a seam for tests only: it runs the child's code on a
+   stand-in in threads of the test process. Nothing in the integration sets it.
 
 `../experimental_macos.py` (the account side, adapted from FindMy.py PR #279): two-factor
 signalling is normalised in `_gsa_request`, so that the released SRP verification stays in
@@ -84,6 +100,9 @@ Beyond the pull request: `_gsa_request`, `_login_mobileme` and a thin override o
 `_gsa_authenticate` check Apple's answers and raise `UnhandledProtocolError` naming the step
 and the field; the MobileMe sign-in counts as successful only if the delegate's status is 0
 and the top-level status is 0 or absent (FindMy 0.10.2 takes the first non-zero of the two).
+The locale sent to Apple is the host's only in the form language_REGION, otherwise `en_US`.
+`tests/test_macos_library_pin.py` pins the source of the replaced library methods, so that an
+upgrade of `findmy` forces a comparison.
 
 Do not replace this subset with the Anisette v2 package globally: legacy
 sessions require the installed v1 package. Update source revisions and tests

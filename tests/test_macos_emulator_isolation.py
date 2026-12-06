@@ -444,6 +444,10 @@ async def test_a_child_that_dies_hard_is_reported_and_replaced(adis, children, c
             line.startswith(("Fatal Python error", "Windows fatal exception")) for line in tail
         )
         assert any(line.startswith("  File ") and line.endswith(" in _act") for line in tail)
+        # The report is made for a public issue: files by name, without their directories.
+        frames = [line for line in tail if line.startswith("  File ")]
+        assert not any("/" in line or "\\" in line for line in frames)
+        assert any(line.startswith('  File "adi.py", line ') for line in frames)
     assert adi.adi_pb == good
     assert await adi.is_machine_provisioned() is True
 

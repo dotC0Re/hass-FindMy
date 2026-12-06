@@ -9,12 +9,14 @@ import copy
 import hashlib
 import importlib
 import importlib.metadata
+import importlib.util
 import json
 import locale
 import logging
 import os
 import plistlib
 import stat
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -270,18 +272,39 @@ def test_emulator_counts_as_installed_only_from_the_pinned_archive(
     assert _emulator_installed() is expected
 
 
-def test_import_check_reports_only_the_type_of_the_failure(monkeypatch):
-    def missing(name):
-        assert name == "macos_adi_emulator.adi"
-        msg = "No module named 'macos_adi_emulator' at /secret/path"
-        raise ModuleNotFoundError(msg)
+def test_import_check_passes_on_the_reason_of_the_child_process(monkeypatch):
+    """The adapter does not import the emulator itself; the vendored check does, in a child."""
+    versions = {"macos-adi-emulator": "0.1.0", "unicorn": "2.1.4"}
+    answers = iter(
+        [
+            macos.ImportCheck("ModuleNotFoundError", {}, 0.1),
+            macos.ImportCheck("the check process ended (SIGSEGV)", versions, 0.2),
+            macos.ImportCheck(None, versions, 0.3),
+        ]
+    )
+    monkeypatch.setattr(macos, "emulator_import_check", lambda: next(answers))
 
-    monkeypatch.setattr(importlib, "import_module", missing)
+    def forbidden(name):
+        msg = f"{name} was imported into this process"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(importlib, "import_module", forbidden)
+
     assert _emulator_import_failure() == "ModuleNotFoundError"
-    monkeypatch.setattr(importlib, "import_module", lambda _name: SimpleNamespace())
-    assert _emulator_import_failure() == "AttributeError"
-    monkeypatch.setattr(importlib, "import_module", lambda _name: SimpleNamespace(Adid=object))
+    assert _emulator_import_failure() == "the check process ended (SIGSEGV)"
     assert _emulator_import_failure() is None
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("macos_adi_emulator") is not None,
+    reason="the emulator is installed here; the test needs it missing",
+)
+def test_import_check_of_a_missing_emulator_runs_in_a_real_child_process(monkeypatch):
+    """No stand-in: a child process is started, fails to import and says why."""
+    monkeypatch.setattr(macos, "_IN_PROCESS_EMULATOR_FOR_TESTS", None)
+
+    assert _emulator_import_failure() == "ModuleNotFoundError"
+    assert "macos_adi_emulator" not in sys.modules
 
 
 async def test_missing_binary_does_not_install_emulator(hass, monkeypatch):
@@ -611,7 +634,7 @@ async def test_emulator_that_cannot_be_imported_is_an_emulator_error(binary, mon
         raise ModuleNotFoundError(msg)
 
     monkeypatch.setattr(macos, "_IN_PROCESS_EMULATOR_FOR_TESTS", missing)
-    # The emulator is imported by the first call, in its own thread.
+    # The emulator is imported by the first call, not when the provider is built.
     provider = mac.MacOSAnisetteProvider(binary)
     with pytest.raises(mac.MacOSEmulatorError, match=r"failed \(ModuleNotFoundError\)") as raised:
         _ = await provider.get_headers("ignored", "ignored")
@@ -1091,19 +1114,23 @@ async def test_missing_find_my_token_still_reaches_the_flow_as_the_librarys_key_
     assert config_flow._is_missing_find_my_token(error.value)
 
 
-# --- The provider and the emulator's thread ------------------------------------------------
+# --- The provider and the emulator's process -----------------------------------------------
 
 
-async def test_closing_the_provider_stops_the_emulator_thread(binary, emulator):
-    """The emulator runs in a thread of its own (E-2), which must not outlive its account."""
+async def test_closing_the_provider_stops_the_emulator(binary, emulator):
+    """The emulator runs apart from the provider (E-2) and must not outlive its account.
+
+    Here it is the in-process stand-in; tests/test_macos_emulator_isolation.py proves the same
+    for a real child process.
+    """
     provider = mac.MacOSAnisetteProvider(binary)
     _ = await provider.get_headers("ignored", "ignored")
-    thread = provider._adi._current
-    assert thread is not None
-    assert thread.alive
+    child = provider._adi._current
+    assert child is not None
+    assert child.alive
 
     await provider.close()
-    await asyncio.wait_for(asyncio.wrap_future(thread.finished), 5)
+    await asyncio.wait_for(asyncio.wrap_future(child.finished), 5)
 
     assert provider._adi._current is None
     # Closing again changes nothing, and a closed provider says so instead of starting anew.

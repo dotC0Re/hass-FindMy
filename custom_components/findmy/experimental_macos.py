@@ -53,7 +53,6 @@ _LOGGER = logging.getLogger(__name__)
 MACOS_TYPE = "aniMacOSExperimental"
 _EMULATOR_DISTRIBUTION = "macos-adi-emulator"
 # The module the vendored transport imports the emulator from (_vendor/anisette_macos/macos.py).
-_EMULATOR_MODULE = "macos_adi_emulator.adi"
 _EMULATOR_ARCHIVE = (
     "https://github.com/sacca97/os-findmy-e/archive/d4d2a832baf47d1cf43d989879950ac2aec45f47.zip"
 )
@@ -244,19 +243,26 @@ def installed_version(distribution: str) -> str | None:
 
 
 def emulator_import_failure() -> str | None:
-    """Import the emulator and return the type of the error, or None if it imports.
+    """Try to import the emulator in a child process; None if it imports, else a short reason.
 
     The metadata can say installed while the package cannot be used: an aborted install, or a
-    native library of unicorn that does not load on the host. Blocking; run in an executor.
+    native library of unicorn that does not load on the host. The import runs in a child
+    process, never in this one: it loads Unicorn's native library, and a library that crashes
+    while it loads must end the check, not Home Assistant. The reason is the type of the
+    error or how the child ended ("the check process ended (SIGSEGV)", "no answer within
+    60 s"), never a text of the emulator. Blocking for up to a minute; run in an executor.
     """
-    # The installer may have added files after this process last looked at sys.path.
-    importlib.invalidate_caches()
-    try:
-        module = importlib.import_module(_EMULATOR_MODULE)
-        _ = module.Adid  # the name the vendored transport uses
-    except Exception as err:  # noqa: BLE001  # any failure means the same: not usable
-        return type(err).__name__
-    return None
+    from ._vendor.anisette_macos import (
+        macos as vendored,  # load only for experimental accounts
+    )
+
+    check = vendored.emulator_import_check()
+    _LOGGER.debug(
+        "macOS ADI emulator: import check in a child process took %.2f s: %s",
+        check.seconds,
+        check.failure or "imports",
+    )
+    return check.failure
 
 
 @dataclass
@@ -462,7 +468,7 @@ async def _async_ensure_emulator(hass: HomeAssistant, preflight: _Preflight) -> 
         disabled,
     )
     # Without the pinned install the import is tried only when nothing will be installed:
-    # a module imported now would stay loaded in place of the one the installer brings.
+    # whatever imports then is not the pinned emulator, and the installer replaces it anyway.
     if installed or disabled:
         failure = await hass.async_add_executor_job(emulator_import_failure)
         if failure is None:
@@ -672,9 +678,10 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
     """Adapt the isolated macOS ADI backend to FindMy 0.10.2's provider API.
 
     Construct, use, serialize and close only on the owning FindMy worker. The emulator
-    itself runs in a thread of its own (see _vendor/anisette_macos/macos.py), so that neither
-    the worker's loop nor Home Assistant's waits for emulation, and it is built on first use,
-    not here.
+    itself runs in a child process of its own (see _vendor/anisette_macos/macos.py): neither
+    the worker's loop nor Home Assistant's waits for emulation, and a crash or a hang of the
+    emulator ends that process, not Home Assistant. The process is started on first use, not
+    here.
     """
 
     def __init__(self, path: Path, state: Mapping[str, Any] | None = None) -> None:
@@ -852,8 +859,8 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
             # imported and the emulated daemon is booted. Apple has not been contacted yet.
             provisioned = await self._session.is_provisioned()
         except Exception as err:  # noqa: BLE001  # sanitize emulator boundary failures
-            # The texts of the vendored EmulatorError (a deadline, a thread that does not
-            # stop) carry no state; of anything else only the type is safe to show.
+            # The texts of the vendored EmulatorError (a deadline, a process that crashed or
+            # could not be started) carry no state; of anything else only the type is safe.
             detail = str(err) if isinstance(err, EmulatorError) else type(err).__name__
             msg = (
                 f"The macOS ADI emulator failed ({detail}) while it was asked whether the "
@@ -952,7 +959,7 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
             _LOGGER.warning("Closing the macOS Anisette provider failed (%s)", type(err).__name__)
 
     def _close_emulator(self) -> None:
-        """Stop the emulator's thread and drop the emulator. Idempotent, and never raises."""
+        """Kill the emulator's process and drop the emulator. Idempotent, and never raises."""
         adi = getattr(self, "_adi", None)  # missing if the constructor failed before it
         if adi is None:
             return

@@ -357,6 +357,15 @@ def _seconds(value: Any) -> float | None:
     return None
 
 
+# The path in a frame line of a traceback, as faulthandler and the interpreter print it.
+_FRAME_PATH = re.compile(r'(  File ")[^"\n]*[\\/]([^"\\/\n]+")')
+
+
+def _without_directories(line: str) -> str:
+    """A frame line with the file's name only: directories can hold the name of a user."""
+    return _FRAME_PATH.sub(r"\1\2", line)
+
+
 def _parent_sys_path() -> list[str]:
     # Absolute, because the child resolves relative entries against its own working directory.
     return [os.path.abspath(entry) for entry in sys.path if isinstance(entry, str)]
@@ -1024,7 +1033,12 @@ class MacOSADI(BaseADI):
         _retire_all(self._children, "closed")
 
     def diagnostics(self) -> dict[str, object]:
-        """Plain, JSON-safe facts about the emulator processes of this instance. No ADI state."""
+        """Plain, JSON-safe facts about the emulator processes of this instance. No ADI state.
+
+        Made to be attached to a public issue: the stderr tail holds only lines of fixed
+        formats (see _StderrTail), here without the directories of the files they name. Safe
+        to call from another thread while a call runs.
+        """
         child = self._current
         record = self._record
         with record.lock:
@@ -1041,7 +1055,7 @@ class MacOSADI(BaseADI):
                 "last_start": dict(record.last_start) if record.last_start else None,
                 "last_exit": dict(record.last_exit) if record.last_exit else None,
                 "versions": dict(record.versions),
-                "stderr_tail": list(record.stderr_tail),
+                "stderr_tail": [_without_directories(line) for line in record.stderr_tail],
                 "stderr_withheld_lines": record.stderr_withheld,
             }
 

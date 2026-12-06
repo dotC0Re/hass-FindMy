@@ -16,6 +16,8 @@ offline tests do not establish that Apple currently accepts a new sign-in.
    no Git executable is required. The archive is checked against a SHA-256 recorded in
    the integration before anything of it is unpacked or built; what the build and the
    emulator pull from PyPI (setuptools, unicorn, certifi) is not covered by that check.
+   After the install, unicorn is put back to 2.1.4 and certifi to the version Home
+   Assistant had before.
    Once the emulator is installed from the pinned archive, later starts do not install it
    again and do not need GitHub, as long as Home Assistant's Python environment stays the
    same. On Home Assistant OS and in the official container a Core update replaces that
@@ -98,12 +100,16 @@ Do not publish debug dumps of the emulator.
 
 ## How the emulator runs, and what that means
 
-The emulator runs inside the Home Assistant process, in a thread of its own per account.
-Each call has a time limit of 90 seconds, a guess that nothing was measured against;
-after a call that runs out of time or fails, the emulator is thrown away and rebuilt from
-the last state that was known to be good. A fault in the emulator's native library
-(Unicorn) would still end Home Assistant as a whole: there is no process isolation. Every
-setup attempt that gets as far as Apple registers a new emulated Mac for the Apple ID.
+The emulator runs in a process of its own per experimental account, started by Home
+Assistant when the account first needs it and stopped with the account. Each call has a
+time limit of 90 seconds, a guess that nothing was measured against; after a call that runs
+out of time or fails, the process is killed and a new one is started from the last state
+that was known to be good. A fault in the emulator's native library (Unicorn) ends that
+process, not Home Assistant; the entry then shows how the process ended. The process costs
+memory: one more Python interpreter with Unicorn per experimental account, an amount that
+was not measured. It runs as the same user as Home Assistant and can read what Home
+Assistant can read, so it contains crashes and hangs, not hostile code. Every setup attempt
+that gets as far as Apple registers a new emulated Mac for the Apple ID.
 
 ## Verification and troubleshooting
 
@@ -111,6 +117,22 @@ Offline tests mock the Apple HTTP exchanges and emulator; they must never provis
 a real machine. Live acceptance requires a deliberate sign-in, 2FA, a successful
 report fetch, and a restart followed by another fetch with the same identity.
 Do not repeatedly retry an Apple rejection: new setup attempts create new devices.
+
+Two aids show where an attempt stopped:
+
+- **Debug logging.** Switch on "Enable debug logging" on the integration's page, repeat the
+  step once, switch it off again and read the downloaded log. Every stage writes what it
+  did, how long it took and how it ended: the check of the binary, the installation, the
+  start of the emulator process and each of its calls, the provisioning steps with HTTP
+  status and Apple's numeric status, and the sign-in steps. The lines carry status codes,
+  durations, sizes and the names of fields, never their values, so the log can be attached
+  to an issue. When the emulator process crashed, the frames of the crash are in the log.
+- **Diagnostics.** "Download diagnostics" in the menu of the account entry gives a file with
+  the versions (integration, Home Assistant, Python, FindMy, emulator, unicorn), whether the
+  binary is present and matches, the state of the installation, counts and durations of the
+  header requests, the last failure with its step, and what is known about the emulator
+  process (started, discarded, last exit status, the last frames of a crash). It contains
+  no Apple ID, password, token, device identifier or saved state.
 
 - **Missing/unsupported binary:** check the configuration path, read permissions
   and exact SHA-256. No Apple request has been made for this failure.
@@ -127,6 +149,11 @@ Do not repeatedly retry an Apple rejection: new setup attempts create new device
   with `--skip-pip`), cannot be imported on this host, or failed before anything was
   sent to Apple. The message names the case and the type of the error. Trying again
   does not help until the installation changes.
+- **Emulator process crashed or ran out of time:** the message says during which call,
+  and the exit status or signal (for example `SIGSEGV`, or `SIGKILL` when the system ran
+  out of memory) or that the process was killed after 90 seconds. The next request starts
+  a new process from the last good state, so a single occurrence heals itself. If it
+  repeats, attach the diagnostics file: it shows where the process stopped.
 - **Saved state cannot be used:** the stored state of the emulated Mac is damaged.
   Re-authentication cannot repair it and does not replace it on its own: remove the
   entry and add the account again, which registers a new emulated device.

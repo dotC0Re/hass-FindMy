@@ -413,6 +413,64 @@ async def test_provider_status_and_adi_report_of_a_loaded_account(
     await runtime.async_close()
 
 
+async def test_sentences_of_the_adi_report_are_shown_and_data_in_them_is_hidden(
+    hass: HomeAssistant, storage: RuntimeStorage, binary: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The failure text and the crash frames are what a diagnosis needs; they must survive."""
+    entry, runtime = await _macos_entry(hass, storage, binary)
+    failure = (
+        "The macOS ADI call request_otp did not finish within 90 s; its emulator process was killed"
+    )
+    frames = [
+        "Windows fatal exception: access violation",
+        "Current thread 0x00001a2c [findmy-adi-pipe] (most recent call first):",
+        '  File "adi.py", line 391 in call',
+        "findmy-adi-child: uncaught ValueError",
+    ]
+    crash = "exit code 0xC0000409 (STATUS_STACK_BUFFER_OVERRUN)"
+    report = {
+        "last_failure": failure,
+        "stderr_tail": [
+            *frames,
+            crash,
+            f"mail {EMAIL}",
+            "0123456789abcdef0123456789abcdef",
+            "blob QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3",
+            "x" * 401,
+        ],
+        # Sentences are accepted under the two named fields only.
+        "last_operation": {"name": "request_otp", "outcome": failure},
+    }
+    monkeypatch.setattr(vendored_macos.MacOSADI, "diagnostics", lambda self: report, raising=False)
+
+    adi = (await diagnose(hass, entry))["experimental_macos"]["adi"]
+
+    assert adi["last_failure"] == failure
+    assert adi["stderr_tail"] == [*frames, crash, "<hidden>", "<hidden>", "<hidden>", "<hidden>"]
+    assert adi["last_operation"] == {"name": "request_otp", "outcome": "<hidden>"}
+    await runtime.async_close()
+
+
+async def test_the_real_adi_report_passes_the_filter_whole(
+    hass: HomeAssistant, storage: RuntimeStorage, binary: Path
+) -> None:
+    """What the vendored module reports after a failed call is shown, not hidden."""
+    entry, runtime = await _macos_entry(hass, storage, binary)
+    provider = runtime._account._anisette
+    with pytest.raises(mac.MacOSEmulatorError):
+        # No stand-in emulator and none installed: a real child process fails to import it.
+        await storage.worker.run(lambda: provider.get_headers("x", "y"))
+
+    adi = (await diagnose(hass, entry))["experimental_macos"]["adi"]
+
+    assert adi["isolation"] == "child process"
+    assert adi["children_started"] == 1
+    assert adi["last_failure"].startswith("Importing the macOS ADI emulator failed (")
+    assert adi["last_operation"]["name"] == "is_machine_provisioned"
+    assert "<hidden>" not in json.dumps(adi)
+    await runtime.async_close()
+
+
 async def test_an_adi_report_that_raises_is_reported_by_type(
     hass: HomeAssistant, storage: RuntimeStorage, binary: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

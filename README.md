@@ -104,6 +104,11 @@ about a fetch name the device and the time of a report, not its position. The `a
 package behind the integrated provider is left out on purpose: its debug lines contain the
 provisioning secrets of the emulated device. Do not set its logger to debug for a log you share.
 
+Every entry also offers "Download diagnostics". The file holds versions, the kind of entry and
+Anisette backend, counts, the time, duration and error type of the last fetch and, for the
+experimental macOS backend, the state of the binary, the emulator and its process. It is built
+from an allow-list and contains no Apple ID, password, token, key, device identifier or URL.
+
 ## Increasing the update frequency
 
 By default, the integration will only use your account to fetch for updates once per 15 minutes. This is to

@@ -17,13 +17,14 @@ derived from Home Assistant's source and Dockerfile, not observed.
 
 ## Status of the findings
 
-Fixed on 2026-12-06, after the review (four parallel fix sessions, merged and wired
-together on `main`, version 2026.12.2):
+Fixed on 2026-12-06, after the review, in two rounds (parallel fix sessions, merged and
+wired together on `main`): version 2026.12.2, then 2026.12.3 with the emulator in a child
+process, debug logging along the whole path and a diagnostics download.
 
 | Finding | State |
 |---|---|
-| E-1 | Fixed for the archive: the requirement carries its SHA-256. `unicorn` is put back to 2.1.4 after the emulator's install (reasoned from Home Assistant's source, tested with its installer mocked). Open: setuptools for the build and `certifi` are still resolved freely. |
-| E-2 | Partly fixed: the emulator runs in a thread of its own per account, off the worker loop, with a deadline of 90 s per call and a stop through the engine. Open: no process isolation, so a fault in Unicorn's native code still ends Home Assistant; a hang while the emulated daemon boots cannot be stopped; nothing was measured or run against the real emulator. |
+| E-1 | Fixed for the archive: the requirement carries its SHA-256. After the emulator's install `unicorn` is put back to 2.1.4 and `certifi` to the version that was installed before (reasoned from Home Assistant's source, tested with its installer mocked). Open: the setuptools that builds the archive cannot be pinned through Home Assistant's installer (it would need uv's `--build-constraint`). |
+| E-2 | Fixed as far as it can be without the real emulator. Since 2026.12.3 the emulator runs in a child process per account (`_vendor/anisette_macos/_emulator_child.py`); Home Assistant's process never imports it. A fault in Unicorn's native code ends that process and is reported with its exit status; a hang, also while the emulated daemon boots, is ended by killing the process on the 90 s deadline; the child ends itself when its pipe to Home Assistant closes or a job runs far past the deadline. The import check of the preflight runs in a child too. Proved with a stand-in emulator in real child processes (Windows locally, Linux in CI). Open: nothing was measured or run against the real emulator; the memory of one more Python process with Unicorn per experimental account is unknown; the child runs as Home Assistant's user, so it contains crashes, not hostile code. |
 | E-3 | Fixed: the preflight imports the emulator; a missing or unusable emulator, a wrong binary and a damaged state end as an entry error with the reason. |
 | E-4 | Not fixable while the emulator comes from GitHub; the documentation now says that every Core update on Home Assistant OS and Container installs it again. |
 | E-5 | Fixed: only this requirement is forgotten, the preflight is serialised, three failed installs per run at most, and the form waits a minute at most. |
@@ -31,14 +32,24 @@ together on `main`, version 2026.12.2):
 | E-7 | Fixed. |
 | E-8 | Fixed: error classes and form errors of their own; damaged state is reported as such everywhere. |
 | E-9, E-10, E-11, E-13, E-14, E-17 | Fixed. |
-| E-12 | Fixed for the preflight (one open, regular file only, bounded read). The file is still read again by the provider, the vendored code and the emulator. |
-| E-16 | Fixed for the vendored loggers; `httpcore` is unchanged. |
+| E-12 | Fixed: the child process reads the binary once, checks the SHA-256 of those bytes and hands the emulator a private copy of exactly them (owner-only directory, removed after the boot). The checks in the preflight and the constructor remain as early errors with a readable text. |
+| E-16 | Fixed for the vendored loggers; the emulated device's identity no longer has a repr that lists its identifiers. `httpcore` is unchanged. |
 | E-19 | Largely fixed: the sign-in runs against a fake server in the suite, the round trip fails without restored files, the provisioning has a test per failure. |
-| E-15, E-18, E-20, E-21 | E-18 and E-20 are documented; E-15 and E-21 are unchanged. |
+| E-15 | The locale is fixed: the host's is sent only in the form language_REGION, otherwise `en_US`. The other values (client info of macOS 26.0, Xcode headers, time zone, user agent of the report fetch) are left as the upstream pull requests send them, on purpose: users report sign-ins working with them and nothing can be tested against Apple here. |
+| E-18, E-20 | Documented. |
+| E-21 | `tests/test_macos_library_pin.py` pins the source of the three library methods the adapter replaces and checks the private attributes it relies on; an upgrade of `findmy` fails there with instructions. Open: `_login_mobileme` passes `auth=` through the library to aiohttp, which deprecates it (the library's own report fetch does the same); to be replaced with the next library upgrade. |
 
-The recommendation below stands in a weaker form: the backend can no longer stall the
-fetches of other accounts, but it still runs unverified third-party emulation inside Home
-Assistant, and nothing of it has run against Apple or with the real binary.
+For troubleshooting (2026.12.3): with "Enable debug logging" every step writes what it did,
+how long it took and how it ended (preflight, installs, emulator process, provisioning,
+sign-in), with status codes and field names but no values; a config entry's diagnostics
+download reports versions, the state of the binary, the emulator and its process, and the
+last failure, built from an allow-list. See `docs/EXPERIMENTAL_MACOS.md`.
+
+The recommendation below stands in a weaker form: a crash or a hang of the emulator no
+longer reaches Home Assistant or the fetches of other accounts, but the backend still runs
+unverified third-party emulation as Home Assistant's user, it is installed again from GitHub
+after every Core update (E-4), and nothing of it has run against Apple or with the real
+binary.
 
 ## Verdict
 
