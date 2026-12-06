@@ -93,8 +93,12 @@ from .experimental_macos import (
     MacOSAnisetteProvider,
     MacOSAppleAccount,
     MacOSBackendError,
+    MacOSBinaryError,
+    MacOSEmulatorError,
     MacOSRequirementsError,
+    MacOSStateError,
     async_ensure_binary,
+    binary_path,
     uses_macos,
 )
 from .redaction import REDACTED as _REDACTED
@@ -131,6 +135,12 @@ _2FA_TIMEOUT = 60.0
 _LOCAL_TIMEOUT = 30.0
 # Stopping runs the account's close on the worker, itself limited to 10 s by the worker.
 _WORKER_STOP_TIMEOUT = 15.0
+# How long a sign-in waits for the preparation of the experimental macOS backend (review finding
+# E-5). The preparation checks the binary and, the first time, has Home Assistant install the
+# emulator: a download and a build, behind Home Assistant's one install lock, which can take
+# minutes and cannot be cancelled. After this the form says that the installation is still
+# running and can be submitted again; the preparation goes on in the background.
+_MACOS_PREPARE_TIMEOUT = 60.0
 
 # The token FindMy needs to fetch location reports. Since Apple changed its sign-in in
 # October 2026, sign-ins are reported to end without it (FindMy.py issue #278). The
@@ -138,6 +148,9 @@ _WORKER_STOP_TIMEOUT = 15.0
 # verified against Apple.
 _FIND_MY_TOKEN = "searchPartyToken"  # noqa: S105 - the name of a field, not a secret
 _ISSUE_TRACKER_URL = "https://github.com/malmeloo/FindMy.py/issues"
+# The setup guide of the experimental macOS backend. A link: an installation through HACS does
+# not contain the docs directory of the repository.
+_MACOS_DOCS_URL = "https://github.com/dotC0Re/hass-FindMy/blob/main/docs/EXPERIMENTAL_MACOS.md"
 
 # Flow input that must never reach a log: the account password, the private key
 # of a static tag (it grants location access forever, since static keys never
@@ -335,8 +348,10 @@ def _error_key(  # noqa: PLR0911  # one return per kind of failure reads best as
         _LOGGER.warning("Apple did not return the Find My token during %s", action)
         return "find_my_token_missing"
     if isinstance(err, MacOSBackendError):
-        _LOGGER.warning("%s", err)
-        return "anisette_failed"
+        _LOGGER.warning(
+            "The experimental macOS backend failed during %s: %s", action, _tame(str(err))
+        )
+        return _macos_error_key(err)
     anisette_failure = _anisette_failure(err)
     if anisette_failure is not None:
         _LOGGER.warning(
@@ -358,6 +373,25 @@ def _error_key(  # noqa: PLR0911  # one return per kind of failure reads best as
         return "cannot_connect"
     _LOGGER.error("Unexpected response from Apple during %s", action, exc_info=err)
     return "protocol_error"
+
+
+def _macos_error_key(err: MacOSBackendError) -> str:
+    """The form error for a failure of the experimental macOS backend (review finding E-8).
+
+    Each cause has a text of its own, because they need different things from the user. All
+    but the base class are local failures that sent nothing to Apple; the base class itself
+    stands for a failure after Apple was contacted, such as a refused provisioning, which
+    registered a device.
+    """
+    if isinstance(err, MacOSRequirementsError):
+        return "macos_requirements_unavailable"
+    if isinstance(err, MacOSBinaryError):
+        return "macos_binary_invalid"
+    if isinstance(err, MacOSEmulatorError):
+        return "macos_emulator_failed"
+    if isinstance(err, MacOSStateError):
+        return "macos_state_invalid"
+    return "macos_anisette_failed"
 
 
 def _is_valid_anisette_url(url: str) -> bool:
@@ -386,6 +420,10 @@ def _is_valid_anisette_url(url: str) -> bool:
 # ValueError where FindMy.py translates it), or values of the wrong shape (TypeError,
 # AssertionError).
 _IDENTITY_ERRORS = (ValueError, KeyError, TypeError, AssertionError)
+# The same for the saved state of the experimental macOS backend, which can also hold a part of
+# the wrong shape where a mapping is expected (a device that is a string: AttributeError).
+# Damaged state is reported as such and never replaced by a new device (review finding E-8).
+_MACOS_STATE_ERRORS = (*_IDENTITY_ERRORS, AttributeError)
 
 # The second half of the two log lines that tell why Apple may announce a new device.
 _NEW_DEVICE = "signing in as a new device"
@@ -448,7 +486,7 @@ def _reusable_identity(
     if not (isinstance(uid, str) and uid and isinstance(devid, str) and devid):
         if experimental_macos and uses_macos(account_data):
             msg = "The saved macOS identity has missing device ids"
-            raise MacOSBackendError(msg)
+            raise MacOSStateError(msg)
         return None
 
     stored = _stored_anisette(account_data)
@@ -625,15 +663,23 @@ class _LoginSession:
         if experimental_macos:
             if libs_path is None:
                 msg = "The experimental backend needs a validated macOS binary"
-                raise MacOSBackendError(msg)
-            if identity is not None:
-                # Never silently replace an unreadable macOS identity with a new device.
-                try:
-                    return MacOSAppleAccount.from_json(identity, anisette_libs_path=libs_path)
-                except _IDENTITY_ERRORS as err:
-                    msg = f"The saved macOS identity cannot be restored ({type(err).__name__})"
-                    raise MacOSBackendError(msg) from None
-            return MacOSAppleAccount(MacOSAnisetteProvider(libs_path))
+                raise MacOSBinaryError(msg)
+            try:
+                if identity is not None:
+                    # Never silently replace an unreadable macOS identity with a new device.
+                    try:
+                        return MacOSAppleAccount.from_json(identity, anisette_libs_path=libs_path)
+                    except _MACOS_STATE_ERRORS as err:
+                        msg = f"The saved macOS identity cannot be restored ({type(err).__name__})"
+                        raise MacOSStateError(msg) from None
+                return MacOSAppleAccount(MacOSAnisetteProvider(libs_path))
+            except MacOSBackendError as err:
+                if type(err) is not MacOSBackendError:
+                    raise
+                # Creating the account starts the emulator and sends nothing to Apple, so a
+                # failure here that names no cause of its own is one of the emulator, not the
+                # failure after contacting Apple that the base class stands for in the form.
+                raise MacOSEmulatorError(str(err)) from None
         if identity is not None:
             try:
                 # A copy per attempt: the library keeps the nested dicts it is given, and a
@@ -729,6 +775,21 @@ class _LoginSession:
             await account.close()
 
 
+def _retrieve_preparation_outcome(task: asyncio.Task[Path]) -> None:
+    """Take the outcome of a preparation of the experimental backend, waited for or not.
+
+    A flow stops waiting for it after _MACOS_PREPARE_TIMEOUT, and may end before it finishes.
+    Without this, asyncio would log an exception nobody retrieved as an error of its own.
+    """
+    if task.cancelled():
+        return
+    err = task.exception()
+    if err is not None:
+        _LOGGER.debug(
+            "The preparation of the experimental macOS backend failed: %s", _tame(str(err))
+        )
+
+
 async def _async_stop_worker(worker: FindMyWorker | None) -> None:
     """Stop a flow's worker without letting a stuck close hold up the caller."""
     if worker is None:
@@ -776,6 +837,9 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # Set once Home Assistant removed the flow; no worker may be started after it.
         self._removed = False
         self._experimental_macos: bool | None = None
+        # The preparation of the experimental backend, while it may still be running after the
+        # sign-in stopped waiting for it; see _async_prepare_macos.
+        self._macos_preparation: asyncio.Task[Path] | None = None
 
         # Plain data copied out of the session's jobs. Home Assistant's side never
         # touches a FindMy object.
@@ -800,21 +864,28 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Map a failure to a form error key, log it, and keep Apple's words for the form."""
         if isinstance(err, InvalidCredentialsError):
             self._rejection = _rejection_reason(err, self._login_email)
+        elif isinstance(err, MacOSBackendError):
+            # The text of a refused provisioning quotes Apple's status as it was received.
+            self._rejection = _tame(str(err))
         else:
-            self._rejection = (
-                str(err) if isinstance(err, MacOSBackendError) else _anisette_failure(err)
-            )
+            self._rejection = _anisette_failure(err)
         return _error_key(err, action, remote_anisette=remote_anisette, email=self._login_email)
 
     def _error_placeholders(self) -> dict[str, str]:
         """What the texts of the form errors refer to; needed by every form that shows one."""
         return {
-            # Used by the texts of the invalid_auth and anisette_failed errors.
+            # Used by the texts of the invalid_auth, anisette_failed and macos_* errors that
+            # quote what went wrong. For the macOS backend that is not always Apple's word.
             "apple_message": self._rejection or _NO_REJECTION_DETAILS,
             # Used by the text of the find_my_token_missing error.
             "issue_tracker_url": _ISSUE_TRACKER_URL,
             # Used by the text of the anisette_libs_changed error.
             "anisette_libs_path": str(anisette_libs_path(self.hass)),
+            # Used by the text of the macos_binary_invalid error and the description of the
+            # experimental option: where the binary goes in this installation.
+            "macos_binary_path": str(binary_path(self.hass)),
+            # Used by the texts of the macos_* errors that point to the setup guide.
+            "macos_docs_url": _MACOS_DOCS_URL,
         }
 
     def _reset_login(self) -> None:
@@ -1001,19 +1072,43 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if self._experimental_macos is None
             else self._experimental_macos
         )
-        if selected_macos:
-            suggested["advanced_options"] = {"experimental_macos": True}
-        elif self._experimental_macos is False:
+        if selected_macos or self._experimental_macos is False:
+            # Merged into the suggestions: replacing them dropped the stored remote URL from the
+            # form after a failed macOS attempt, which brought back G7 (review finding E-7).
             advanced_suggestions = cast(
                 "dict[str, object]", suggested.setdefault("advanced_options", {})
             )
-            advanced_suggestions["experimental_macos"] = False
+            advanced_suggestions["experimental_macos"] = selected_macos
         return self.async_show_form(
             step_id="reauth_confirm",
             data_schema=self.add_suggested_values_to_schema(DATA_SCHEMA_ACC_LOGIN, suggested),
             errors=errors,
             description_placeholders={**placeholders, "account": email},
         )
+
+    async def _async_prepare_macos(self) -> Path | None:
+        """Prepare the experimental backend, waiting at most _MACOS_PREPARE_TIMEOUT for it.
+
+        Returns the validated binary, or None while the preparation is still running. It then
+        goes on in the background, and the next attempt of this flow waits for that same run
+        instead of starting another. Raises what async_ensure_binary raises.
+        """
+        task = self._macos_preparation
+        if task is None or task.done():
+            # A run that ended while nobody waited is not reused: its check of the binary may
+            # be out of date, and a new run is quick once the emulator is installed.
+            task = self.hass.async_create_background_task(
+                async_ensure_binary(self.hass), "findmy experimental macOS preparation"
+            )
+            task.add_done_callback(_retrieve_preparation_outcome)
+            self._macos_preparation = task
+        # `wait` rather than a timeout around the task: it neither cancels the task nor mistakes
+        # a TimeoutError of the preparation itself for the end of the waiting.
+        done, _pending = await asyncio.wait({task}, timeout=_MACOS_PREPARE_TIMEOUT)
+        if not done:
+            return None
+        self._macos_preparation = None
+        return task.result()
 
     async def _async_restart_login(self, error: str) -> config_entries.ConfigFlowResult:
         """Drop the current account and ask for the login again."""
@@ -1030,12 +1125,18 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """
         advanced = info.get("advanced_options") or {}
         anisette_url = advanced.get("anisette_url") or None
-        default_macos = (
-            self._experimental_macos
-            if self._experimental_macos is not None
-            else self.source == config_entries.SOURCE_REAUTH
-            and uses_macos(self._reauth_account_data())
-        )
+        if self.source == config_entries.SOURCE_REAUTH:
+            # Without the field a re-authentication stays with the backend the entry uses, or
+            # the one chosen in an earlier attempt of this flow.
+            default_macos = (
+                self._experimental_macos
+                if self._experimental_macos is not None
+                else uses_macos(self._reauth_account_data())
+            )
+        else:
+            # Only the ticked option selects the experimental backend, not an earlier attempt
+            # of this flow (review finding E-17).
+            default_macos = False
         experimental_macos = advanced.get("experimental_macos", default_macos)
         self._experimental_macos = experimental_macos
         if experimental_macos and anisette_url:
@@ -1057,19 +1158,42 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except MacOSBackendError as err:
                 error = self._error(err, "restore macOS identity")
                 return self._show_login_form({"base": error})
-            if identity is None:
+            if (
+                identity is None
+                and experimental_macos
+                and not uses_macos(self._reauth_account_data())
+            ):
+                # The entry may well hold an identity; it is not taken over on purpose.
+                _LOGGER.info(
+                    (
+                        "Switching the account to the experimental macOS backend, which "
+                        "registers a new emulated device with Apple; %s"
+                    ),
+                    _NEW_DEVICE,
+                )
+            elif identity is None:
                 _LOGGER.info("The stored account data holds no device identity; %s", _NEW_DEVICE)
 
         libs_path: Path | None = None
         if experimental_macos:
             try:
-                libs_path = await async_ensure_binary(self.hass)
-            except MacOSRequirementsError as err:
-                _LOGGER.warning("%s", err)
-                return self._show_login_form({"base": "macos_requirements_unavailable"})
+                libs_path = await self._async_prepare_macos()
             except MacOSBackendError as err:
-                _LOGGER.warning("%s", err)
-                return self._show_login_form({"base": "macos_binary_invalid"})
+                # The preparation checks the binary and installs the emulator, and never
+                # contacts Apple. A failure of it that names no cause of its own is one of the
+                # binary, the one thing it checks itself.
+                cause = MacOSBinaryError(str(err)) if type(err) is MacOSBackendError else err
+                error = self._error(cause, "the preparation of the experimental macOS backend")
+                return self._show_login_form({"base": error})
+            if libs_path is None:
+                _LOGGER.warning(
+                    (
+                        "The experimental macOS backend is not ready after %s s; Home Assistant "
+                        "may still be installing its emulator, which goes on in the background"
+                    ),
+                    _MACOS_PREPARE_TIMEOUT,
+                )
+                return self._show_login_form({"base": "macos_requirements_unavailable"})
         elif anisette_url is None:
             # The integrated provider must find its library bundle in place; otherwise it
             # downloads one itself, unchecked and without a time limit. Checked before every

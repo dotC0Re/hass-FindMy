@@ -88,6 +88,9 @@ _LOGGER = logging.getLogger(__name__)
 # or ValueError where FindMy.py translates it), an unknown login state or Anisette type
 # (ValueError), a wrong `type` marker (AssertionError), or a value of the wrong shape (TypeError).
 _RESTORE_ERRORS = (ValueError, KeyError, AssertionError, TypeError)
+# The same for the saved state of the experimental macOS backend, which can also hold a part of
+# the wrong shape where a mapping is expected (a device that is a string: AttributeError).
+_MACOS_RESTORE_ERRORS = (*_RESTORE_ERRORS, AttributeError)
 
 # Closing waits for aiohttp to shut its connections down, which can hang on a dead network.
 _CLOSE_TIMEOUT = 15.0
@@ -164,16 +167,15 @@ async def async_local_anisette_libs(hass: HomeAssistant, account_data: object) -
     new download does not either, which only the user can resolve (the message names the file
     to delete), and ConfigEntryNotReady if a bundle has to be downloaded, because there is
     none or to repair a damaged one, and that failed, so that Home Assistant tries the setup
-    again later. Experimental macOS binary errors need user intervention; emulator
-    installation failures are retryable as well.
+    again later. For an account of the experimental macOS backend the same split holds: a failed
+    installation of the emulator is retried, every other failure (binary, emulator, saved state)
+    needs the user and ends as ConfigEntryError with the error's text.
     """
     if uses_macos(account_data):
         try:
             return await async_ensure_binary(hass)
-        except MacOSRequirementsError as err:
-            raise ConfigEntryNotReady(str(err)) from err
         except MacOSBackendError as err:
-            raise ConfigEntryError(str(err)) from err
+            raise _macos_setup_error(err) from err
     if not _uses_local_anisette(account_data):
         return None
     try:
@@ -184,7 +186,7 @@ async def async_local_anisette_libs(hass: HomeAssistant, account_data: object) -
         raise ConfigEntryNotReady(str(err)) from err
 
 
-def _broken_data_error(err: Exception) -> ConfigEntryError:
+def _broken_data_error(err: Exception, *, macos: bool = False) -> ConfigEntryError:
     # The exception names a field or a type, never a value, so it is safe to show. An
     # AssertionError of the library has no text at all.
     detail = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
@@ -192,7 +194,22 @@ def _broken_data_error(err: Exception) -> ConfigEntryError:
         f"The stored Apple account data cannot be restored ({detail}). "
         "Remove this entry and add the account again."
     )
+    if macos:
+        msg += " That registers a new emulated device with Apple."
     return ConfigEntryError(msg)
+
+
+def _macos_setup_error(err: MacOSBackendError) -> ConfigEntryError | ConfigEntryNotReady:
+    """What Home Assistant is told when the experimental backend cannot open an account.
+
+    Only a failed installation of the emulator can go away on its own; for everything else
+    (binary, emulator, saved state) the user has to act, and the entry says why instead of
+    showing a generic setup error (review finding E-3). The texts name paths, types and Apple's
+    status, never secrets.
+    """
+    if isinstance(err, MacOSRequirementsError):
+        return ConfigEntryNotReady(str(err))
+    return ConfigEntryError(str(err))
 
 
 @final
@@ -283,8 +300,14 @@ class AccountRuntime:
         def restore() -> AsyncAppleAccount:
             # A second copy, so that `stored` stays what the entry held whatever the library
             # does with the mapping it was restored from.
-            account_class = MacOSAppleAccount if uses_macos(stored) else AsyncAppleAccount
-            return account_class.from_json(
+            if uses_macos(stored):
+                try:
+                    return MacOSAppleAccount.from_json(
+                        copy.deepcopy(stored), anisette_libs_path=anisette_libs_path
+                    )
+                except _MACOS_RESTORE_ERRORS as err:
+                    raise _broken_data_error(err, macos=True) from err
+            return AsyncAppleAccount.from_json(
                 copy.deepcopy(stored), anisette_libs_path=anisette_libs_path
             )
 
@@ -305,6 +328,10 @@ class AccountRuntime:
                 account = factory()
             except _RESTORE_ERRORS as err:
                 raise _broken_data_error(err) from err
+            except MacOSBackendError as err:
+                # The emulator is missing or does not start, or the saved state or the binary
+                # is unusable. Nothing was created that would need closing.
+                raise _macos_setup_error(err) from err
 
             try:
                 state = account.login_state

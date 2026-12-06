@@ -27,8 +27,9 @@ Limits
 ------
 * A filter belongs to one logger and is not inherited, so the loggers have to be known by
   name: the ones that exist when the integration is imported, the modules of this package and
-  the modules of FindMy.py that make requests. A module FindMy.py adds later is not covered
-  until it is listed here.
+  of its sub-packages (the vendored code under ``_vendor`` included, found without importing
+  it), and the modules of FindMy.py that make requests. A module FindMy.py adds later is not
+  covered until it is listed here.
 * Somebody who sets the level of the ``anisette`` logger to debug by name, in the ``logger``
   configuration or with its service, gets these lines. That is a decision of its own and is
   left alone; only the general switches (the default level, the button on the integration
@@ -47,8 +48,12 @@ import logging
 import pkgutil
 import re
 import traceback
-from typing import Final, final, override
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, final, override
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 REDACTED: Final = "**REDACTED**"
 
@@ -137,6 +142,22 @@ class _UrlCredentialFilter(logging.Filter):
 _FILTER = _UrlCredentialFilter()
 
 
+def _module_names(package: str, package_path: list[str]) -> Iterator[str]:
+    """The names of the modules of a package and of all its sub-packages, found on disk.
+
+    ``pkgutil.walk_packages`` would import every sub-package to find its modules. The vendored
+    code of the experimental macOS backend must not be imported by the integration's start
+    (it is loaded only for an account that uses it), so the directories are listed instead
+    (review finding E-16).
+    """
+    for directory in package_path:
+        for module in pkgutil.iter_modules([directory]):
+            name = f"{package}.{module.name}"
+            yield name
+            if module.ispkg:
+                yield from _module_names(name, [str(Path(directory, module.name))])
+
+
 def protect_logs(package: str, package_path: list[str]) -> None:
     """Install the protections described in the module docstring. Safe to call again.
 
@@ -145,7 +166,7 @@ def protect_logs(package: str, package_path: list[str]) -> None:
     integrations in an executor thread.
     """
     names = {package, *_LIBRARY_LOGGERS}
-    names.update(f"{package}.{module.name}" for module in pkgutil.iter_modules(package_path))
+    names.update(_module_names(package, package_path))
     names.update(
         name
         # A copy: creating a logger below adds to the dictionary.
