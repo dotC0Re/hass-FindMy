@@ -65,6 +65,8 @@ from .experimental_macos import (
     MacOSRequirementsError,
     MacOSStateError,
     async_ensure_binary,
+    provider_adi_diagnostics,
+    provider_status,
     uses_macos,
 )
 from .worker import WorkerNotRunningError
@@ -79,6 +81,7 @@ if TYPE_CHECKING:
     from findmy import AccountStateMapping, LocationReport, RollingKeyPairSource
     from findmy.keys import HasHashedPublicKey
 
+    from .experimental_macos import MacOSProviderStatus
     from .worker import FindMyWorker
 
     type FetchSource = HasHashedPublicKey | RollingKeyPairSource
@@ -262,6 +265,9 @@ class AccountRuntime:
         self._last_fetch: datetime | None = None
         self._last_fetch_ok: bool | None = None
         self._last_fetch_duration: timedelta | None = None
+        # The type name of what the latest fetch raised, for the diagnostics. Only the name:
+        # the texts of the library's errors can carry Apple's messages.
+        self._last_fetch_error: str | None = None
 
     @override
     def __repr__(self) -> str:
@@ -309,11 +315,13 @@ class AccountRuntime:
             # A second copy, so that `stored` stays what the entry held whatever the library
             # does with the mapping it was restored from.
             if uses_macos(stored):
+                _LOGGER.debug("Restoring entry %s with the experimental macOS backend", entry_id)
                 try:
                     return MacOSAppleAccount.from_json(
                         copy.deepcopy(stored), anisette_libs_path=anisette_libs_path
                     )
                 except _MACOS_RESTORE_ERRORS as err:
+                    _LOGGER.debug("Restoring entry %s failed (%s)", entry_id, type(err).__name__)
                     raise _broken_data_error(err, macos=True) from err
             return AsyncAppleAccount.from_json(
                 copy.deepcopy(stored), anisette_libs_path=anisette_libs_path
@@ -394,9 +402,15 @@ class AccountRuntime:
             # Also after a failure: a fetch that renewed the session may still fail later on.
             return reports, error, _snapshot(account)
 
-        reports, error, snapshot = await self._worker.run(fetch, timeout=timeout)
+        try:
+            reports, error, snapshot = await self._worker.run(fetch, timeout=timeout)
+        except Exception as err:
+            # The job did not finish (a timeout, a stopping worker); nothing else is known.
+            self._last_fetch_error = type(err).__name__
+            raise
         self.login_state = snapshot.login_state
         self._session_data = snapshot.session_data
+        self._last_fetch_error = None if error is None else type(error).__name__
         if error is not None:
             raise error
         assert reports is not None
@@ -480,3 +494,26 @@ class AccountRuntime:
     def last_fetch_duration(self) -> timedelta | None:
         """How long the latest fetch took; None while one is running."""
         return None if self._fetching else self._last_fetch_duration
+
+    @property
+    def last_fetch_error(self) -> str | None:
+        """The type name of the error the latest fetch ended with, None if it did not fail."""
+        return self._last_fetch_error
+
+    @property
+    def macos_status(self) -> MacOSProviderStatus | None:
+        """The status record of the experimental macOS provider, None for any other account.
+
+        The record is immutable and replaced as a whole by the worker, so reading it from Home
+        Assistant's loop while a job runs is safe; this does not touch the library account
+        otherwise.
+        """
+        return provider_status(self._account)
+
+    def macos_adi_report(self) -> object | None:
+        """What the ADI object of the macOS provider reports about itself, None if it cannot.
+
+        Called from Home Assistant's loop for the diagnostics while the worker may be running a
+        job; that is why the ADI object's report has to be safe to ask for at any time.
+        """
+        return provider_adi_diagnostics(self._account)

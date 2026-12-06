@@ -30,8 +30,15 @@ class DeviceState(TypedDict):
     serial: NotRequired[str]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class Device:
+    """The identity of one emulated Mac.
+
+    The generated repr would list the device UUID, the serial number and the other identifiers,
+    which together are the trusted device. A device ends up in a log line or an exception text
+    through a stray ``%r`` or an f-string easily, so the repr is empty on purpose.
+    """
+
     _CLIENT_INFO_KEY = "clientInfo"
     _USER_AGENT_KEY = "userAgent"
     _DEVICE_UUID_KEY = "UUID"
@@ -45,6 +52,9 @@ class Device:
     local_user_uuid: str = field(default_factory=lambda: secrets.token_hex(32).upper())
     adi_id: str = field(default_factory=lambda: str(uuid.uuid4()).upper())
     serial: str = field(default_factory=_new_serial)
+
+    def __repr__(self) -> str:
+        return "Device(<identifiers hidden>)"
 
     @classmethod
     def from_json(cls, data: DeviceState) -> Self:

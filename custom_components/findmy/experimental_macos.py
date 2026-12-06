@@ -13,6 +13,7 @@ import asyncio
 import base64
 import binascii
 import copy
+import functools
 import hashlib
 import importlib
 import importlib.metadata
@@ -22,10 +23,12 @@ import locale
 import logging
 import os
 import plistlib
+import re
 import stat
+import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, Unpack, cast
 from urllib.parse import urlsplit
@@ -67,6 +70,13 @@ _EMULATOR_ARCHIVE = (
 _EMULATOR_ARCHIVE_SHA256 = "427a76d56c5c180ca93b536ed958e6c0a869c110f587ad47d566adc90246b18f"
 # uv records the URL without the fragment in direct_url.json, so emulator_installed() keeps
 # comparing against _EMULATOR_ARCHIVE.
+#
+# The setuptools that builds the archive cannot be pinned from here. Home Assistant's installer
+# passes its constraints (package_constraints.txt, which does pin setuptools) with uv's
+# `--constraint`, and that applies to the packages that get installed, not to the isolated
+# environment uv builds a source archive in: that would need `--build-constraint`, which
+# Home Assistant does not pass and a requirement string cannot carry. The archive's hash covers
+# the emulator's own code; the build backend is whatever PyPI serves at install time.
 MACOS_REQUIREMENT = (
     f"{_EMULATOR_DISTRIBUTION} @ {_EMULATOR_ARCHIVE}"
     f"#sha256={_EMULATOR_ARCHIVE_SHA256}&subdirectory=macOS-ADI-emulator"
@@ -85,7 +95,15 @@ _MAX_BINARY_SIZE = 32 * 1024 * 1024
 # running the installer. Each one is up to three uv runs under Home Assistant's global install
 # lock, and the runtime retries a failed setup for as long as Home Assistant runs.
 _MAX_FAILED_INSTALLS = 3
+# A package the emulator's install may upgrade inside Home Assistant, and is put back if it did.
+# Home Assistant constrains it only from below (`certifi>=2021.5.30` in its
+# package_constraints.txt), and installs with `uv pip install --upgrade`.
+_CERTIFI = "certifi"
 _PREFLIGHT_DATA = f"{DOMAIN}_macos_preflight"
+_TOO_LARGE = (
+    f"The macOS ADI binary is too large (more than {_MAX_BINARY_SIZE >> 20} MiB), so it is not "
+    "the supported file; replace it, see docs/EXPERIMENTAL_MACOS.md"
+)
 _2FA_REQUIRED = 409
 # Longest part of Apple's status message that goes into an error text.
 _MAX_STATUS_MESSAGE = 200
@@ -144,6 +162,7 @@ def validate_binary(path: Path) -> None:
     regular file is read, and never more than the size limit plus one byte, so that a FIFO or
     a device at the path can neither block this thread nor fill the memory.
     """
+    # The debug lines name no path: the error texts show it where the user needs it.
     try:
         # Non-blocking, because opening a FIFO for reading would otherwise wait for a writer.
         # A regular file ignores the flag. Symlinks are followed: the hash decides.
@@ -151,20 +170,35 @@ def validate_binary(path: Path) -> None:
         with os.fdopen(fd, "rb") as file:
             info = os.fstat(file.fileno())
             if not stat.S_ISREG(info.st_mode):
-                msg = f"The macOS ADI binary at {path} is not a regular file"
+                _LOGGER.debug("macOS ADI binary: found, but it is not a regular file")
+                msg = (
+                    f"The macOS ADI binary at {path} is not a regular file; "
+                    "replace it with the supported file, see docs/EXPERIMENTAL_MACOS.md"
+                )
                 raise MacOSBinaryError(msg)
             if info.st_size > _MAX_BINARY_SIZE:
-                msg = "The supplied macOS ADI binary is too large"
-                raise MacOSBinaryError(msg)
+                _LOGGER.debug(
+                    "macOS ADI binary: found, %d bytes, over the size limit", info.st_size
+                )
+                raise MacOSBinaryError(_TOO_LARGE)
             data = file.read(_MAX_BINARY_SIZE + 1)
     except OSError as err:
-        msg = f"Place the supported macOS ADI binary at {path}; see docs/EXPERIMENTAL_MACOS.md"
+        _LOGGER.debug("macOS ADI binary: not found or not readable (%s)", type(err).__name__)
+        msg = (
+            f"The macOS ADI binary cannot be read at {path} ({type(err).__name__}). "
+            "Place the supported macOS ADI binary there; see docs/EXPERIMENTAL_MACOS.md"
+        )
         raise MacOSBinaryError(msg) from err
     if len(data) > _MAX_BINARY_SIZE:  # the file grew after fstat
-        msg = "The supplied macOS ADI binary is too large"
-        raise MacOSBinaryError(msg)
-    if hashlib.sha256(data).hexdigest() != BINARY_SHA256:
-        msg = f"The macOS ADI binary at {path} has an unsupported SHA-256; expected {BINARY_SHA256}"
+        _LOGGER.debug("macOS ADI binary: found, grew past the size limit while it was read")
+        raise MacOSBinaryError(_TOO_LARGE)
+    matches = hashlib.sha256(data).hexdigest() == BINARY_SHA256
+    _LOGGER.debug("macOS ADI binary: found, %d bytes, SHA-256 matches: %s", len(data), matches)
+    if not matches:
+        msg = (
+            f"The macOS ADI binary at {path} has an unsupported SHA-256; expected {BINARY_SHA256}. "
+            "Replace it with the supported file, see docs/EXPERIMENTAL_MACOS.md"
+        )
         raise MacOSBinaryError(msg)
 
 
@@ -190,6 +224,25 @@ def emulator_installed() -> bool:
     return isinstance(source, dict) and source.get("url") == _EMULATOR_ARCHIVE
 
 
+_VERSION = re.compile(r"[0-9A-Za-z.+!_-]{1,40}")
+
+
+def installed_version(distribution: str) -> str | None:
+    """The version an installed distribution's metadata states, or None if it is not installed.
+
+    Only the metadata is read, nothing is imported. A version that does not look like one
+    comes back as "unreadable", so that whatever damaged metadata holds never reaches a log
+    line or a diagnostics file. Blocking; run in an executor.
+    """
+    try:
+        version = importlib.metadata.version(distribution)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    except Exception:  # noqa: BLE001  # damaged metadata raises many types
+        return "unreadable"
+    return version if version and _VERSION.fullmatch(version) else "unreadable"
+
+
 def emulator_import_failure() -> str | None:
     """Import the emulator and return the type of the error, or None if it imports.
 
@@ -213,6 +266,27 @@ class _Preflight:
     # Two experimental accounts that start together run the installer once.
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     failed_installs: int = 0
+    # One of the fixed texts of _install_failure, for the diagnostics.
+    last_install_failure: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightStatus:
+    """What the diagnostics report about the preflight: plain values, no secrets."""
+
+    failed_installs: int
+    max_failed_installs: int
+    last_install_failure: str | None
+
+
+def preflight_status(hass: HomeAssistant) -> PreflightStatus:
+    """The state of the preflight in this run of Home Assistant. Read-only; loop only."""
+    preflight = hass.data.get(_PREFLIGHT_DATA)
+    if not isinstance(preflight, _Preflight):
+        return PreflightStatus(0, _MAX_FAILED_INSTALLS, None)
+    return PreflightStatus(
+        preflight.failed_installs, _MAX_FAILED_INSTALLS, preflight.last_install_failure
+    )
 
 
 def _preflight(hass: HomeAssistant) -> _Preflight:
@@ -245,28 +319,51 @@ def _forget_requirement(hass: HomeAssistant, attribute: str, requirement: str) -
 
 
 def _install_failure(preflight: _Preflight) -> MacOSBackendError:
-    """The error for a failed install, by how often the install failed in this run."""
+    """The error for a failed install, by how often the install failed in this run.
+
+    The text is one of two fixed ones, and is kept for the diagnostics.
+    """
     if preflight.failed_installs >= _MAX_FAILED_INSTALLS:
         msg = (
             f"Installing the optional macOS ADI emulator failed {_MAX_FAILED_INSTALLS} times; "
             "it is not tried again until Home Assistant restarts. Check GitHub/PyPI access and "
             "the Home Assistant dependency installation log"
         )
-        return MacOSEmulatorError(msg)
-    msg = (
-        "Could not install the optional macOS ADI emulator; check GitHub/PyPI access "
-        "and the Home Assistant dependency installation log"
-    )
-    return MacOSRequirementsError(msg)
+        error: MacOSBackendError = MacOSEmulatorError(msg)
+    else:
+        msg = (
+            "Could not install the optional macOS ADI emulator; check GitHub/PyPI access "
+            "and the Home Assistant dependency installation log"
+        )
+        error = MacOSRequirementsError(msg)
+    preflight.last_install_failure = msg
+    return error
 
 
 async def _async_install(hass: HomeAssistant, preflight: _Preflight) -> None:
     """Run Home Assistant's installer for the emulator, a bounded number of times per run."""
     if preflight.failed_installs >= _MAX_FAILED_INSTALLS:
+        _LOGGER.debug(
+            "macOS ADI emulator: install not tried, the limit of failed installs is reached"
+        )
         raise _install_failure(preflight)
+    attempt = preflight.failed_installs + 1
+    certifi_before = await hass.async_add_executor_job(installed_version, _CERTIFI)
+    _LOGGER.debug(
+        "macOS ADI emulator: install attempt %d (failed so far: %d of at most %d) started",
+        attempt,
+        preflight.failed_installs,
+        _MAX_FAILED_INSTALLS,
+    )
+    started = time.perf_counter()
     try:
         await async_process_requirements(hass, DOMAIN, [MACOS_REQUIREMENT], is_built_in=False)
     except RequirementsNotFound as err:
+        _LOGGER.debug(
+            "macOS ADI emulator: install attempt %d failed after %.1f s",
+            attempt,
+            time.perf_counter() - started,
+        )
         preflight.failed_installs += 1
         # Home Assistant refuses a requirement whose install failed until it restarts. Below the
         # bound, forget only this one, so that the next setup attempt or retry installs again.
@@ -280,7 +377,30 @@ async def _async_install(hass: HomeAssistant, preflight: _Preflight) -> None:
                 "it is installed again after a restart"
             )
         raise _install_failure(preflight) from err
+    _LOGGER.debug(
+        "macOS ADI emulator: install attempt %d succeeded after %.1f s",
+        attempt,
+        time.perf_counter() - started,
+    )
     await _async_hold_unicorn(hass)
+    await _async_restore_certifi(hass, certifi_before)
+
+
+async def _async_put_back(hass: HomeAssistant, requirement: str) -> bool:
+    """Install one pinned requirement again, after the emulator's install changed it.
+
+    Home Assistant installs each requirement with a uv run of its own, so this leaves exactly
+    the pinned version in place. Returns whether it worked; a failure is reported by the caller.
+    """
+    # Home Assistant skips a requirement it has seen installed in this run, also when the
+    # emulator's install has changed the package since.
+    _forget_requirement(hass, "is_installed_cache", requirement)
+    try:
+        await async_process_requirements(hass, DOMAIN, [requirement], is_built_in=False)
+    except RequirementsNotFound:
+        _forget_requirement(hass, "install_failure_history", requirement)
+        return False
+    return True
 
 
 async def _async_hold_unicorn(hass: HomeAssistant) -> None:
@@ -290,40 +410,76 @@ async def _async_hold_unicorn(hass: HomeAssistant) -> None:
     failure here (for example a Home Assistant release that constrains unicorn differently)
     must not make the backend unusable.
     """
-    # Home Assistant skips a requirement it has seen installed in this run, also when the
-    # emulator's install has upgraded unicorn since.
-    _forget_requirement(hass, "is_installed_cache", _UNICORN_REQUIREMENT)
-    try:
-        await async_process_requirements(hass, DOMAIN, [_UNICORN_REQUIREMENT], is_built_in=False)
-    except RequirementsNotFound:
-        _forget_requirement(hass, "install_failure_history", _UNICORN_REQUIREMENT)
-        _LOGGER.warning(
-            "Could not install %s for the macOS ADI emulator; it uses the unicorn version that "
-            "is installed",
-            _UNICORN_REQUIREMENT,
-        )
+    if await _async_put_back(hass, _UNICORN_REQUIREMENT):
+        version = await hass.async_add_executor_job(installed_version, "unicorn")
+        _LOGGER.debug("macOS ADI emulator: unicorn held at %s", version)
+        return
+    _LOGGER.warning(
+        "Could not install %s for the macOS ADI emulator; it uses the unicorn version that "
+        "is installed",
+        _UNICORN_REQUIREMENT,
+    )
+
+
+async def _async_restore_certifi(hass: HomeAssistant, before: str | None) -> None:
+    """Put certifi back to the version that was installed before the emulator's install.
+
+    The emulator pulls certifi in, Home Assistant only constrains it from below and installs
+    with `--upgrade`, so the install can replace the CA bundle every TLS connection of Home
+    Assistant uses. Best effort, like the unicorn hold, and never repeated: a failure leaves
+    the newer version in place, which is what Home Assistant would have installed anyway.
+    """
+    after = await hass.async_add_executor_job(installed_version, _CERTIFI)
+    if before in {None, "unreadable", after}:
+        _LOGGER.debug("macOS ADI emulator: %s stays at %s", _CERTIFI, after)
+        return
+    _LOGGER.debug(
+        "macOS ADI emulator: the install changed %s from %s to %s, putting it back",
+        _CERTIFI,
+        before,
+        after,
+    )
+    requirement = f"{_CERTIFI}=={before}"
+    if await _async_put_back(hass, requirement):
+        restored = await hass.async_add_executor_job(installed_version, _CERTIFI)
+        _LOGGER.debug("macOS ADI emulator: %s is at %s again", _CERTIFI, restored)
+        return
+    _LOGGER.warning(
+        "Could not put %s back to %s after installing the macOS ADI emulator; it stays at %s",
+        _CERTIFI,
+        before,
+        after,
+    )
 
 
 async def _async_ensure_emulator(hass: HomeAssistant, preflight: _Preflight) -> None:
     """Make sure the emulator can be imported, installing it if needed and allowed."""
     installed = await hass.async_add_executor_job(emulator_installed)
     disabled = _installing_disabled(hass)
+    _LOGGER.debug(
+        "macOS ADI emulator: installed from the pinned archive: %s; installing is disabled: %s",
+        installed,
+        disabled,
+    )
     # Without the pinned install the import is tried only when nothing will be installed:
     # a module imported now would stay loaded in place of the one the installer brings.
     if installed or disabled:
         failure = await hass.async_add_executor_job(emulator_import_failure)
         if failure is None:
+            await _async_log_versions(hass)
             return
+        _LOGGER.debug("macOS ADI emulator: import failed (%s)", failure)
         if disabled:
             if installed:
                 msg = (
                     f"The optional macOS ADI emulator is installed but cannot be imported "
-                    f"({failure}), and Home Assistant is set not to install packages"
+                    f"({failure}), and Home Assistant is set not to install packages "
+                    "(--skip-pip): reinstall it by hand, see docs/EXPERIMENTAL_MACOS.md"
                 )
             else:
                 msg = (
                     "The optional macOS ADI emulator is not installed, and Home Assistant is "
-                    "set not to install packages; install it by hand, see "
+                    "set not to install packages (--skip-pip); install it by hand, see "
                     "docs/EXPERIMENTAL_MACOS.md"
                 )
             raise MacOSEmulatorError(msg)
@@ -331,8 +487,23 @@ async def _async_ensure_emulator(hass: HomeAssistant, preflight: _Preflight) -> 
     await _async_install(hass, preflight)
     failure = await hass.async_add_executor_job(emulator_import_failure)
     if failure is not None:
-        msg = f"The optional macOS ADI emulator is installed but cannot be imported ({failure})"
+        _LOGGER.debug("macOS ADI emulator: import after the install failed (%s)", failure)
+        msg = (
+            f"The optional macOS ADI emulator is installed but cannot be imported ({failure}); "
+            "see the Home Assistant log for the installation of macos-adi-emulator and unicorn"
+        )
         raise MacOSEmulatorError(msg)
+    await _async_log_versions(hass)
+
+
+async def _async_log_versions(hass: HomeAssistant) -> None:
+    """Log the versions the emulator will run with, if anyone reads debug lines."""
+    if not _LOGGER.isEnabledFor(logging.DEBUG):
+        return
+    emulator, unicorn = await hass.async_add_executor_job(
+        lambda: (installed_version(_EMULATOR_DISTRIBUTION), installed_version("unicorn"))
+    )
+    _LOGGER.debug("macOS ADI emulator: ready, emulator %s, unicorn %s", emulator, unicorn)
 
 
 async def async_ensure_binary(hass: HomeAssistant) -> Path:
@@ -348,13 +519,16 @@ async def async_ensure_binary(hass: HomeAssistant) -> Path:
     preflight = _preflight(hass)
     failed_before = preflight.failed_installs
     path = binary_path(hass)
+    _LOGGER.debug("macOS preflight: checking the binary, then the emulator")
     await hass.async_add_executor_job(validate_binary, path)
     async with preflight.lock:
         if preflight.failed_installs != failed_before:
             # An install ran and failed while this call was under way. Running it again at
             # once would fail the same way; report that failure instead.
+            _LOGGER.debug("macOS preflight: an install failed while this call waited")
             raise _install_failure(preflight)
         await _async_ensure_emulator(hass, preflight)
+    _LOGGER.debug("macOS preflight: passed")
     return path
 
 
@@ -368,8 +542,46 @@ def _require_identity(device_state: Mapping[str, Any]) -> None:
     for key in ("clientInfo", "userAgent", "UUID", "identifier", "localUUID", "serial"):
         value = device_state.get(key)
         if not isinstance(value, str) or not value:
-            msg = "Incomplete saved macOS device identity"
+            # The name of the field only, never what it holds.
+            msg = f"Incomplete saved macOS device identity: '{key}' is missing or not text"
             raise MacOSStateError(msg)
+
+
+def _adi_state_header_problem(state: object, identifier: str) -> str | None:
+    """Why the top level of a saved daemon state is wrong, in fixed words, or None."""
+    if not isinstance(state, dict):
+        return "it is not a mapping"
+    values = cast("dict[str, Any]", state)
+    if values.get("provider") != "macos" or values.get("version") != 1:
+        return "it was not written by this backend or has another version"
+    if values.get("identifier") != identifier:
+        return "it belongs to another device"
+    routing = values.get("routing_information")
+    if routing is not None and not (_is_int(routing) and 0 <= routing < 1 << 64):
+        return "'routing_information' is not a valid number"
+    return None
+
+
+def _adi_state_content_problem(state: Mapping[str, Any]) -> str | None:
+    """Why the host id or the files of a saved daemon state are wrong, or None."""
+    host_uuid = state.get("host_uuid")
+    files = state.get("files")
+    if not isinstance(host_uuid, str):
+        return "'host_uuid' is missing or not text"
+    if not isinstance(files, dict):
+        return "'files' is missing or not a mapping"
+    try:
+        host_id = bytes.fromhex(host_uuid)
+    except ValueError:
+        return "'host_uuid' is not hexadecimal"
+    if len(host_id) != 16:  # noqa: PLR2004  # a UUID
+        return "'host_uuid' has the wrong length"
+    try:
+        for contents in cast("dict[str, Any]", files).values():
+            base64.b64decode(contents, validate=True)
+    except ValueError, TypeError:
+        return "a file in 'files' is not valid base64"
+    return None
 
 
 def _check_saved_adi_state(adi_pb: bytes, identifier: str) -> None:
@@ -377,38 +589,83 @@ def _check_saved_adi_state(adi_pb: bytes, identifier: str) -> None:
 
     MacOSADI raises ValueError, KeyError and TypeError both for damaged state and from the
     emulator it starts. Checking the state here first tells the two apart: a failure while
-    building MacOSADI after this passed comes from the emulator.
+    building MacOSADI after this passed comes from the emulator. The error names what is
+    wrong in fixed words, never a value of the state.
     """
-    msg = "Invalid saved macOS ADI state"
     try:
         state = json.loads(adi_pb)
     except ValueError:
-        raise MacOSStateError(msg) from None
-    if (
-        not isinstance(state, dict)
-        or state.get("provider") != "macos"
-        or state.get("version") != 1
-        or state.get("identifier") != identifier
-    ):
+        problem: str | None = "it is not JSON"
+    else:
+        problem = _adi_state_header_problem(state, identifier)
+        if problem is None:
+            problem = _adi_state_content_problem(state)
+    if problem is not None:
+        msg = f"Invalid saved macOS ADI state: {problem}"
         raise MacOSStateError(msg)
-    host_uuid = state.get("host_uuid")
-    files = state.get("files")
-    routing = state.get("routing_information")
-    if not isinstance(host_uuid, str) or not isinstance(files, dict):
-        raise MacOSStateError(msg)
-    if routing is not None and not (_is_int(routing) and 0 <= routing < 1 << 64):
-        raise MacOSStateError(msg)
-    try:
-        if len(bytes.fromhex(host_uuid)) != 16:  # noqa: PLR2004  # a UUID
-            raise MacOSStateError(msg)
-        for contents in files.values():
-            base64.b64decode(contents, validate=True)
-    except ValueError, TypeError:
-        raise MacOSStateError(msg) from None
 
 
 # Provider closes started from synchronous code; kept until done so they are not collected.
 _PENDING_CLOSES: set[asyncio.Task[None]] = set()
+
+# The longest failure text kept in the status record. The texts are fixed words plus a status
+# code or a field name; the cut only guards against one that is not.
+_MAX_FAILURE_TEXT = 300
+
+_LOCALE_FORM = re.compile(r"[a-z]{2,3}_[A-Z]{2}")
+
+
+@functools.cache
+def _host_locale() -> str:
+    """The host's locale if it has the form language_REGION (de_DE), otherwise en_US.
+
+    A container with LANG=C.UTF-8 reports "C", which no Mac sends. Computed once: the locale
+    of a running Home Assistant does not change.
+
+    The other values of the identity sent to Apple (the client info that says macOS 26.0, the
+    Xcode headers of the two-factor requests, the time zone, the user agent) are deliberately
+    left as the upstream pull requests send them. Users report sign-ins working with them,
+    nothing can be tested against Apple from here, and a value changed on a guess could break
+    an account that works. Review finding E-15 stays open for them.
+    """
+    try:
+        language = locale.getlocale()[0]
+    except ValueError:  # an unknown locale name in the environment
+        language = None
+    return language if language and _LOCALE_FORM.fullmatch(language) else "en_US"
+
+
+@dataclass(frozen=True, slots=True)
+class MacOSFailure:
+    """The latest failure of the provider: where, in fixed words, and when."""
+
+    step: str
+    text: str
+    at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class MacOSProviderStatus:
+    """What the provider knows about itself, for the diagnostics.
+
+    An immutable record of plain values that the worker replaces as a whole whenever something
+    happens, so Home Assistant's loop can read the attribute that holds it at any time without
+    a lock and never sees a half-updated state. Nothing in it identifies the device: counts,
+    times, durations and fixed texts only.
+    """
+
+    # Whether this provider restored a saved identity, as opposed to making a new one.
+    restored: bool
+    # None until the emulator has been asked, which happens with the first header request.
+    provisioned: bool | None = None
+    # Provisionings that ran to the end in this run (a restored device needs none).
+    provisionings: int = 0
+    last_provisioning_duration: float | None = None
+    header_requests: int = 0
+    header_failures: int = 0
+    last_header_at: datetime | None = None
+    last_header_duration: float | None = None
+    last_failure: MacOSFailure | None = None
 
 
 class MacOSAnisetteProvider(BaseAnisetteProvider):
@@ -429,6 +686,8 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
         """
         super().__init__()
         self._session = None
+        # Replaced as a whole by the worker, read by Home Assistant's loop: see the class.
+        self._status = MacOSProviderStatus(restored=state is not None)
         # Lazy imports keep the emulator out of all existing authentication paths.
         from ._vendor.anisette_macos._device import (
             Device,  # load only for experimental accounts
@@ -447,12 +706,15 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
             if not isinstance(state, Mapping):
                 msg = "The saved macOS provider state is not a mapping"
                 raise MacOSStateError(msg)
-            if state.get("type") != MACOS_TYPE or state.get("version") != 1:
-                msg = "Unsupported experimental macOS provider state"
+            if state.get("type") != MACOS_TYPE:
+                msg = "Unsupported experimental macOS provider state: it is not of this backend"
+                raise MacOSStateError(msg)
+            if state.get("version") != 1:
+                msg = "Unsupported experimental macOS provider state: it has another version"
                 raise MacOSStateError(msg)
             device_state = state.get("device")
             if not isinstance(device_state, Mapping):
-                msg = "Incomplete saved macOS device identity"
+                msg = "Incomplete saved macOS device identity: 'device' is missing or not a mapping"
                 raise MacOSStateError(msg)
             _require_identity(device_state)
             self._device = Device.from_json(cast("Any", device_state))
@@ -462,9 +724,13 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
             try:
                 adi_pb = base64.b64decode(cast("Any", encoded), validate=True)
             except binascii.Error, ValueError, TypeError:
-                msg = "Invalid saved macOS ADI state"
+                msg = "Invalid saved macOS ADI state: 'adi_pb' is missing or not valid base64"
                 raise MacOSStateError(msg) from None
             _check_saved_adi_state(adi_pb, self._device.adi_id)
+            # Sizes and a yes/no only: the identity and the daemon state are secrets.
+            _LOGGER.debug(
+                "macOS Anisette: restored a saved identity, daemon state %d bytes", len(adi_pb)
+            )
         else:
             # Apple's edge currently expects the Mac OS X spelling (see SideStore #1745).
             self._device = Device(
@@ -474,12 +740,19 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
                 )
             )
             adi_pb = None
+            _LOGGER.debug("macOS Anisette: made a new identity, not provisioned yet")
         try:
             # Checks the saved state and the binary once more; no emulator is built yet.
             self._adi = MacOSADI(self._device.adi_id, adi_pb, str(path))
         except Exception as err:  # noqa: BLE001  # sanitize emulator boundary failures
             # The state passed the checks above, so this is not damaged data.
-            msg = f"The macOS ADI emulator could not be set up ({type(err).__name__})"
+            _LOGGER.debug(
+                "macOS Anisette: setting up the ADI object failed (%s)", type(err).__name__
+            )
+            msg = (
+                f"The macOS ADI emulator could not be set up ({type(err).__name__}); "
+                "check the binary and the installed emulator, see docs/EXPERIMENTAL_MACOS.md"
+            )
             raise MacOSEmulatorError(msg) from None
         self._session = ProvisioningSession(self._adi, self._device)
 
@@ -527,6 +800,30 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
     def machine(self) -> str:
         return self._headers.get("X-Apple-I-MD-M", "")
 
+    @property
+    def status(self) -> MacOSProviderStatus:
+        """What this provider knows about itself. Safe to read from any thread, see the class."""
+        return self._status
+
+    def _record_failure(self, step: str, text: str, started: float) -> None:
+        """Keep the failure in the status record and say it at debug level.
+
+        ``text`` is one of the fixed texts of this module or the vendored code, never a value
+        of Apple's answer.
+        """
+        text = text[:_MAX_FAILURE_TEXT]
+        self._status = replace(
+            self._status,
+            header_failures=self._status.header_failures + 1,
+            last_failure=MacOSFailure(step=step, text=text, at=datetime.now(UTC)),
+        )
+        _LOGGER.debug(
+            "macOS Anisette: header request failed during %s after %.2f s: %s",
+            step,
+            time.perf_counter() - started,
+            text,
+        )
+
     async def get_headers(  # signature follows FindMy's provider interface
         self,
         user_id: str,
@@ -536,7 +833,10 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
     ) -> dict[str, str]:
         _ = user_id, device_id, serial  # identity comes from the provisioned Mac
         if self._session is None:
-            msg = "The macOS Anisette provider is closed"
+            msg = (
+                "The macOS Anisette provider is closed, so it cannot make headers any more; "
+                "reload the entry"
+            )
             raise MacOSBackendError(msg)
         from ._vendor.anisette_macos._session import (
             ProvisioningError,  # load only for experimental accounts
@@ -545,6 +845,8 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
             EmulatorError,  # load only for experimental accounts
         )
 
+        started = time.perf_counter()
+        step = "emulator start"
         try:
             # The first use of the emulator in this call: on the very first one it is
             # imported and the emulated daemon is booted. Apple has not been contacted yet.
@@ -553,20 +855,47 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
             # The texts of the vendored EmulatorError (a deadline, a thread that does not
             # stop) carry no state; of anything else only the type is safe to show.
             detail = str(err) if isinstance(err, EmulatorError) else type(err).__name__
-            msg = f"The macOS ADI emulator failed ({detail})"
+            msg = (
+                f"The macOS ADI emulator failed ({detail}) while it was asked whether the "
+                "device is provisioned; check the emulator installation, see "
+                "docs/EXPERIMENTAL_MACOS.md"
+            )
+            self._record_failure(step, msg, started)
             raise MacOSEmulatorError(msg) from None
+        _LOGGER.debug(
+            "macOS Anisette: the emulator answered after %.2f s, device provisioned: %s",
+            time.perf_counter() - started,
+            provisioned,
+        )
+        self._status = replace(self._status, provisioned=provisioned)
         try:
             if not provisioned:
+                step = "provisioning"
+                provisioning_started = time.perf_counter()
+                _LOGGER.debug("macOS Anisette: provisioning the device with Apple")
                 await self._session.provision()
+                duration = time.perf_counter() - provisioning_started
+                _LOGGER.debug("macOS Anisette: provisioning finished after %.2f s", duration)
+                self._status = replace(
+                    self._status,
+                    provisioned=True,
+                    provisionings=self._status.provisionings + 1,
+                    last_provisioning_duration=duration,
+                )
+            step = "one-time password"
             otp = await self._session.request_otp()
         except ProvisioningError as err:
             # Its text names the step and the problem in fixed words, see _session.py.
             msg = f"Experimental macOS Anisette: {err}"
+            self._record_failure(step, msg, started)
             raise MacOSBackendError(msg) from None
         except Exception as err:  # noqa: BLE001  # sanitize emulator/HTTP boundary failures
             detail = str(err) if isinstance(err, EmulatorError) else type(err).__name__
-            msg = f"Experimental macOS Anisette failed: {detail}"
+            msg = f"Experimental macOS Anisette failed during {step}: {detail}"
+            self._record_failure(step, msg, started)
             raise MacOSBackendError(msg) from None
+        # Only the locale is normalised; _host_locale says why the rest of the identity is not.
+        locale_name = _host_locale()
         self._headers = {
             "X-Apple-I-Client-Time": datetime.now().astimezone().replace(microsecond=0).isoformat(),
             "X-Apple-I-MD": base64.b64encode(bytes(otp.otp)).decode(),
@@ -576,8 +905,8 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
             "X-Mme-Device-Id": self._device.device_uuid,
             "X-Apple-I-SRL-NO": self._device.serial,
             "X-Apple-I-TimeZone": str(datetime.now().astimezone().tzinfo),
-            "X-Apple-Locale": locale.getlocale()[0] or "en_US",
-            "loc": locale.getlocale()[0] or "en_US",
+            "X-Apple-Locale": locale_name,
+            "loc": locale_name,
         }
         headers = dict(self._headers)
         if with_client_info:
@@ -590,6 +919,20 @@ class MacOSAnisetteProvider(BaseAnisetteProvider):
                     "X-Xcode-Version": "11.2 (11B41)",
                 }
             )
+        elapsed = time.perf_counter() - started
+        self._status = replace(
+            self._status,
+            provisioned=True,
+            header_requests=self._status.header_requests + 1,
+            last_header_at=datetime.now(UTC),
+            last_header_duration=elapsed,
+        )
+        _LOGGER.debug(
+            "macOS Anisette: headers made in %.2f s (with client info: %s, %d fields)",
+            elapsed,
+            with_client_info,
+            len(headers),
+        )
         return headers
 
     async def close(self) -> None:
@@ -678,6 +1021,52 @@ _GSA_STEPS = {"init": "the GSA sign-in (init)", "complete": "the GSA sign-in (co
 _MOBILEME_STEP = "the MobileMe sign-in"
 # Fields of the decrypted spd that FindMy's _gsa_authenticate reads by key.
 _SPD_FIELDS = frozenset({"adsid", "GsIdmsToken"})
+
+
+# Names of fields in Apple's answers that may appear in a debug line. Anything else is only
+# counted: a name comes from the server, and the log is not the place for what it chooses.
+_KNOWN_FIELDS = frozenset(
+    {
+        "B",
+        "M2",
+        "Response",
+        "Status",
+        "au",
+        "c",
+        "dsid",
+        "ec",
+        "em",
+        "hsc",
+        "i",
+        "np",
+        "s",
+        "sp",
+        "spd",
+        "status",
+        "status-message",
+        "delegates",
+        "service-data",
+        "com.apple.mobileme",
+    }
+)
+
+
+def _field_names(mapping: object) -> str:
+    """The names of the fields of an answer for a debug line: known ones, then a count."""
+    if not isinstance(mapping, Mapping):
+        return "none (not a mapping)"
+    answer = cast("Mapping[object, object]", mapping)
+    known = sorted(name for name in answer if isinstance(name, str) and name in _KNOWN_FIELDS)
+    other = len(answer) - len(known)
+    names = ", ".join(known) or "none"
+    return f"{names} (+{other} others)" if other else names
+
+
+def _code(value: object) -> str:
+    """A numeric status code of Apple's for a debug line; anything else is only named."""
+    if _is_int(value) and -(1 << 63) <= cast("int", value) < 1 << 64:
+        return str(value)
+    return "missing" if value is None else "not a number"
 
 
 def _answer_error(step: str, name: str) -> UnhandledProtocolError:
@@ -811,13 +1200,19 @@ class MacOSAppleAccount(AsyncAppleAccount):
 
     async def _gsa_request(self, parameters: dict[str, Any]) -> dict[str, Any]:
         provider = cast("MacOSAnisetteProvider", self._anisette)
+        operation = parameters.get("o")
+        step = _GSA_STEPS.get(str(operation), "a GSA request")
         cpd = await provider.get_cpd(self._uid, self._devid)
         try:
             self._uid = base64.b64decode(cpd["X-Apple-I-MD-LU"], validate=True).decode()
             self._devid = cpd["X-Mme-Device-Id"].lower()
         except KeyError, UnicodeDecodeError, ValueError:
-            msg = "The macOS provider returned an invalid identity"
+            msg = (
+                f"The macOS provider returned an invalid identity for {step}; "
+                "the emulated device's saved state may be damaged"
+            )
             raise UnhandledProtocolError(msg) from None
+        started = time.perf_counter()
         response = await self._gsa_http.post(
             self._ENDPOINT_GSA,
             headers={
@@ -830,14 +1225,24 @@ class MacOSAppleAccount(AsyncAppleAccount):
                 {"Header": {"Version": "1.0.1"}, "Request": {"cpd": cpd, **parameters}}
             ),
         )
+        _LOGGER.debug(
+            "%s: HTTP %s after %.2f s", step, response.status_code, time.perf_counter() - started
+        )
         if not response.ok:
-            msg = f"Error response for GSA request: {response.status_code}"
+            msg = f"Error response for GSA request: {response.status_code} (during {step})"
             raise UnhandledProtocolError(msg)
-        operation = parameters.get("o")
-        step = _GSA_STEPS.get(str(operation), "a GSA request")
-        result = _check_gsa_answer(_read_plist(response, step), operation, step)
+        answer = _read_plist(response, step)
+        result = _check_gsa_answer(answer, operation, step)
         status = result["Status"]
+        _LOGGER.debug(
+            "%s: Apple's status ec=%s hsc=%s; fields of the answer: %s",
+            step,
+            _code(status.get("ec")),
+            _code(status.get("hsc")),
+            _field_names(result),
+        )
         if operation == "complete" and status.get("hsc") == _2FA_REQUIRED and not status.get("au"):
+            _LOGGER.debug("%s: normalising the two-factor signal (hsc %d)", step, _2FA_REQUIRED)
             status["au"] = "trustedDeviceSecondaryAuth"
         return result
 
@@ -850,11 +1255,19 @@ class MacOSAppleAccount(AsyncAppleAccount):
         encrypted spd, which only the library decrypts and reads by key; one that is missing
         would otherwise end the config flow as "Unknown error".
         """
+        _LOGGER.debug("The GSA sign-in starts")
         try:
-            return await super()._gsa_authenticate(username, password)
+            state = await super()._gsa_authenticate(username, password)
         except KeyError as err:
             name = err.args[0] if err.args and err.args[0] in _SPD_FIELDS else "a field"
+            _LOGGER.debug("The GSA sign-in ended: the decrypted spd has no usable '%s'", name)
             raise _answer_error(_GSA_STEPS["complete"], f"spd.{name}") from None
+        except Exception as err:
+            # Only the type: the text of the library's errors can carry Apple's message.
+            _LOGGER.debug("The GSA sign-in ended with %s", type(err).__name__)
+            raise
+        _LOGGER.debug("The GSA sign-in ended, login state %s", state.name)
+        return state
 
     async def _login_mobileme(self) -> LoginState:
         if self.login_state != LoginState.AUTHENTICATED:
@@ -869,6 +1282,7 @@ class MacOSAppleAccount(AsyncAppleAccount):
             ),
         }
         headers.update(await self.get_anisette_headers())
+        started = time.perf_counter()
         response = await self._http.post(
             self._ENDPOINT_LOGIN_MOBILEME,
             auth=(self._username or "", self._login_state_data["idms_pet"]),
@@ -882,10 +1296,28 @@ class MacOSAppleAccount(AsyncAppleAccount):
                 }
             ),
         )
+        _LOGGER.debug(
+            "%s: HTTP %s after %.2f s",
+            _MOBILEME_STEP,
+            response.status_code,
+            time.perf_counter() - started,
+        )
         if not response.ok:
             msg = f"Error response for MobileMe login: {response.status_code}"
             raise UnhandledProtocolError(msg)
         data = _read_plist(response, _MOBILEME_STEP)
+        delegates_found = data.get("delegates")
+        delegate_found = (
+            delegates_found.get("com.apple.mobileme") if isinstance(delegates_found, dict) else None
+        )
+        _LOGGER.debug(
+            "%s: status %s, delegate status %s; fields of the answer: %s; of the delegate: %s",
+            _MOBILEME_STEP,
+            _code(data.get("status")),
+            _code(delegate_found.get("status")) if isinstance(delegate_found, dict) else "missing",
+            _field_names(data),
+            _field_names(delegate_found),
+        )
         # The sign-in succeeded only if the MobileMe delegate reports status 0 and the answer
         # as a whole reports 0 or nothing. FindMy 0.10.2 takes the first non-zero of the two
         # (`delegate or top-level`), which rejects a successful answer without a top-level
@@ -916,6 +1348,73 @@ class MacOSAppleAccount(AsyncAppleAccount):
             raise _answer_error(_MOBILEME_STEP, "com.apple.mobileme.service-data")
         # The Find My token inside is not checked here: FindMy reads it when fetching and
         # raises KeyError('searchPartyToken'), which the config flow recognises.
+        _LOGGER.debug("%s: accepted, the answer has the fields it needs", _MOBILEME_STEP)
         return self._set_login_state(
             LoginState.LOGGED_IN, {"dsid": dsid, "mobileme_data": service_data}
         )
+
+
+def provider_status(account: object) -> MacOSProviderStatus | None:
+    """The status record of the provider of a library account, or None if it has none.
+
+    None for every account that does not use the experimental backend. Reads one attribute of
+    the account and one of the provider and touches nothing else, so Home Assistant's loop may
+    call it while the worker runs a job with the account; see MacOSProviderStatus.
+    """
+    provider = getattr(account, "_anisette", None)
+    return provider.status if isinstance(provider, MacOSAnisetteProvider) else None
+
+
+@dataclass(frozen=True, slots=True)
+class BinaryFacts:
+    """What the diagnostics report about the user's copy of Apple's binary."""
+
+    present: bool
+    size: int | None
+    # None if the file could not be read as a regular file of acceptable size.
+    hash_matches: bool | None
+
+
+def binary_facts(path: Path) -> BinaryFacts:
+    """Look at the binary the way validate_binary does, but report instead of raise.
+
+    One open, a regular file only, never more than the size limit plus one byte. Blocking; run
+    in an executor.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        with os.fdopen(fd, "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return BinaryFacts(present=True, size=None, hash_matches=None)
+            if info.st_size > _MAX_BINARY_SIZE:
+                return BinaryFacts(present=True, size=info.st_size, hash_matches=None)
+            data = file.read(_MAX_BINARY_SIZE + 1)
+    except OSError:
+        return BinaryFacts(present=False, size=None, hash_matches=None)
+    if len(data) > _MAX_BINARY_SIZE:
+        return BinaryFacts(present=True, size=len(data), hash_matches=None)
+    return BinaryFacts(
+        present=True,
+        size=len(data),
+        hash_matches=hashlib.sha256(data).hexdigest() == BINARY_SHA256,
+    )
+
+
+def provider_adi_diagnostics(account: object) -> object | None:
+    """What the ADI object of an account's provider reports about itself, if it can.
+
+    None if the account has no experimental provider or its ADI object has no ``diagnostics``
+    method (the vendored one gets it with the emulator's process isolation). A method that
+    raises is reported as the name of the error type. The caller filters the result.
+    """
+    provider = getattr(account, "_anisette", None)
+    if not isinstance(provider, MacOSAnisetteProvider):
+        return None
+    report = getattr(getattr(provider, "_adi", None), "diagnostics", None)
+    if not callable(report):
+        return None
+    try:
+        return report()
+    except Exception as err:  # noqa: BLE001  # diagnostics must never fail because of this
+        return {"error": type(err).__name__}

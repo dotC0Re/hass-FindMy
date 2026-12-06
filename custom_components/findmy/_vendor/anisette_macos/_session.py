@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import base64
+import logging
 import plistlib
 import re
 import ssl
+import time as _time
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -13,6 +15,13 @@ import httpx
 if TYPE_CHECKING:
     from ._adi import BaseADI, OneTimePassword
     from ._device import Device
+
+
+# Debug lines only, and only what is safe to read in a public issue: the name of a step,
+# durations, sizes, HTTP status codes, Apple's numeric status code and the NAMES of fields.
+# Never a value of a request or an answer, and never a header: they carry device identifiers,
+# the provisioning blobs and tokens.
+_LOGGER = logging.getLogger(__name__)
 
 
 def get_ssl_context() -> ssl.SSLContext:
@@ -54,6 +63,7 @@ class ProvisioningSession:
         return await self._adi.is_machine_provisioned()
 
     async def provision(self) -> None:
+        _LOGGER.debug("Provisioning: started")
         urls = await self._get_urls()
 
         extra_headers = {
@@ -103,6 +113,10 @@ class ProvisioningSession:
         set_idms_routing = getattr(self._adi, "set_idms_routing", None)
         if routing_information is not None and set_idms_routing is not None:
             await set_idms_routing(routing_information)
+        _LOGGER.debug(
+            "Provisioning: finished, routing information applied: %s",
+            routing_information is not None and set_idms_routing is not None,
+        )
 
     async def request_otp(self) -> OneTimePassword:
         return await self._adi.request_otp()
@@ -111,11 +125,14 @@ class ProvisioningSession:
         # Kept for the life of the session, as released anisette 1.2.4 did: a retry after a
         # failed start or finish then needs no second lookup. Only checked URLs are kept.
         if self._url_bag is not None:
+            _LOGGER.debug("%s: kept from an earlier attempt", _LOOKUP)
             return self._url_bag
 
         content = await self._get(_LOOKUP, "https://gsa.apple.com/grandslam/GsService2/lookup")
         plist = _plist(_LOOKUP, content)
+        _log_fields(_LOOKUP, plist, ("urls",))
         urls = _field(_LOOKUP, plist, "urls", dict)
+        _log_fields(_LOOKUP, urls, ("midStartProvisioning", "midFinishProvisioning"))
 
         self._url_bag = {
             "midStartProvisioning": _apple_url(urls, "midStartProvisioning"),
@@ -149,13 +166,31 @@ class ProvisioningSession:
         data: str | None = None,
     ) -> bytes:
         headers = self._base_headers | extra_headers
+        started = _time.perf_counter()
         # httpx error texts carry the URL and the request; only the class name is passed on.
         try:
             response = await self._http.request(method, url, content=data, headers=headers, timeout=5.0)
         except httpx.TimeoutException as err:
-            raise _error(step, f"Apple did not answer in time ({type(err).__name__})") from None
+            _LOGGER.debug("%s: no answer after %.2f s (%s)", step, _time.perf_counter() - started, type(err).__name__)
+            raise _error(
+                step,
+                f"Apple did not answer in time ({type(err).__name__}); "
+                "check the internet connection of Home Assistant and try again",
+            ) from None
         except httpx.HTTPError as err:
-            raise _error(step, f"the request to Apple failed ({type(err).__name__})") from None
+            _LOGGER.debug("%s: request failed after %.2f s (%s)", step, _time.perf_counter() - started, type(err).__name__)
+            raise _error(
+                step,
+                f"the request to Apple failed ({type(err).__name__}); "
+                "check the internet connection of Home Assistant and try again",
+            ) from None
+        _LOGGER.debug(
+            "%s: HTTP %s after %.2f s, %d bytes",
+            step,
+            response.status_code,
+            _time.perf_counter() - started,
+            len(response.content),
+        )
         if response.is_redirect:
             raise _error(step, f"Apple answered with a redirect (HTTP {response.status_code})")
         if not response.is_success:
@@ -230,9 +265,24 @@ def _field(step: str, mapping: dict, key: str, kind: type) -> Any:
     return value
 
 
+# The fields of the answer that each step reads, for the debug lines.
+_EXPECTED_FIELDS = {
+    _START: ("spim",),
+    _FINISH: ("ptm", "tk", "X-Apple-I-MD-RINFO"),
+}
+
+
+def _log_fields(step: str, mapping: dict, names: tuple[str, ...]) -> None:
+    """Say at debug level which of the expected fields an answer has, by name."""
+    if _LOGGER.isEnabledFor(logging.DEBUG):
+        found = ", ".join(f"{name}: {'present' if name in mapping else 'missing'}" for name in names)
+        _LOGGER.debug("%s: expected fields: %s", step, found)
+
+
 def _response(step: str, content: bytes) -> dict:
     response = _field(step, _plist(step, content), "Response", dict)
     _check_status(response, step)
+    _log_fields(step, response, _EXPECTED_FIELDS.get(step, ()))
     return response
 
 
@@ -246,6 +296,7 @@ def _blob(step: str, response: dict, key: str) -> bytes:
         raise _error(step, f"'{key}' in Apple's answer is empty")
     if len(blob) > _MAX_BLOB_SIZE:
         raise _error(step, f"'{key}' in Apple's answer is larger than {_MAX_BLOB_SIZE} bytes")
+    _LOGGER.debug("%s: '%s' decoded, %d bytes", step, key, len(blob))
     return blob
 
 
@@ -290,5 +341,6 @@ def _check_status(response: dict, step: str = "Provisioning") -> None:
         raise _error(step, "Apple answered with a non-numeric status")
     if not -(1 << 63) <= code < 1 << 64:
         raise _error(step, "Apple answered with a status out of range")
+    _LOGGER.debug("%s: Apple's status code %d", step, code)
     if code != 0:
         raise _error(step, f"Apple rejected it (code {code})")
