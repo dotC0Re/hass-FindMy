@@ -45,7 +45,6 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-    from .config_flow import DeviceEntryData
     from .last_reports import KnownReport
 
 _LOGGER = logging.getLogger(__name__)
@@ -56,9 +55,6 @@ _LOCAL_ALIGNMENT_UPDATE_DELAY = 60
 # A realignment rebuilds the candidates and replays the Bluetooth history. Anyone in radio range
 # can trigger realignments by replaying recorded advertisements, so their cost has to be bounded.
 _LOCAL_REALIGNMENT_REFRESH_COOLDOWN = 60
-# The key index advances every 15 minutes; persisting it on every rollover rewrites
-# core.config_entries for each accessory, so the saved alignment only trails by up to an hour.
-_LOCAL_ALIGNMENT_SAVE_DELAY = 60 * 60
 
 
 async def async_setup_entry(
@@ -117,12 +113,10 @@ class FindMyDeviceTracker(  # pyright: ignore [reportUninitializedInstanceVariab
         )
         self._local_active = False
         # Never, rather than 0.0: the monotonic clock counts from the boot of the host. With
-        # 0.0, an accessory heard within the first hour after a boot (Home Assistant starting
-        # after a power cut) had its alignment saved only once the host had been up an hour,
-        # and a restart before that lost what the advertisements had realigned.
+        # 0.0, nothing of an accessory heard within the first minute after a boot would be
+        # applied or shown at once.
         self._last_local_state_update = -math.inf
         self._last_alignment_update = -math.inf
-        self._last_alignment_save = -math.inf
 
         # Define entity id
         # Set here instead of in a property because it needs a setter, so this is more convenient.
@@ -212,13 +206,13 @@ class FindMyDeviceTracker(  # pyright: ignore [reportUninitializedInstanceVariab
         Taken over: the match, its source, and with the match the guard against older ones (an
         address from before the last rotation that the Bluetooth history still holds). The
         alignment it showed is applied as well, because the guard makes the history replay
-        that follows the generation of the candidates skip this very match, and the entry that
-        the new device was built from may trail the alignment by up to an hour.
+        that follows the generation of the candidates skip this very match. Unloading saves
+        the entry (entry_saver.py), so the new device normally has that alignment already;
         update_alignment() ignores anything behind what the device already knows.
 
         Deliberately not replayed: the rate-limit timestamps (they stay at "never", so the
-        first match of this tracker saves the entry and writes the state at once), saving the
-        entry (the next match does), the realignment refresh (the initial refresh that follows
+        first match of this tracker writes the state at once), saving the entry (the next
+        alignment asks for it), the realignment refresh (the initial refresh that follows
         starts from the alignment applied here) and the dispatcher signal (storage already
         holds the match, and the other entities read it when they are added).
         """
@@ -377,13 +371,9 @@ class FindMyDeviceTracker(  # pyright: ignore [reportUninitializedInstanceVariab
         ):
             self._device.update_alignment(observation.detected_at, observation.key_index)
             self._last_alignment_update = now_mono
-
-        if (
-            observation.can_align
-            and now_mono - self._last_alignment_save >= _LOCAL_ALIGNMENT_SAVE_DELAY
-        ):
-            self._update_entry()
-            self._last_alignment_save = now_mono
+            # Decides when the entry is written: at once only for an index the saved
+            # alignment does not lead to, see entry_saver.py.
+            self._request_entry_save()
 
         identity_changed = (
             previous is None
@@ -511,32 +501,13 @@ class FindMyDeviceTracker(  # pyright: ignore [reportUninitializedInstanceVariab
 
         return attrs
 
-    def _update_entry(self) -> None:
-        entry = self.hass.config_entries.async_get_entry(self._entry_id)
-        if entry is None:
-            _LOGGER.error("Config entry for device tracker disappeared")
-            return
+    def _request_entry_save(self) -> None:
+        """Tell the central saver that the device may differ from its config entry.
 
-        if isinstance(self._device, KeyPair):
-            data: DeviceEntryData = {
-                "type": "device_static",
-                "data": self._device.to_json(),
-            }
-        elif isinstance(self._device, FindMyAccessory):
-            data = {
-                "type": "device_rolling_derived",
-                "data": self._device.to_json(),
-            }
-        elif isinstance(self._device, FixedRollingKeyPairAccessory):  # pyright: ignore[reportUnnecessaryIsInstance]
-            data = {
-                "type": "device_rolling_pre_generated",
-                "data": self._device.to_json(),
-            }
-        else:
-            _LOGGER.error("Unknown device type for entry update: %s", type(self._device))
-            return
-
-        _ = self.hass.config_entries.async_update_entry(entry, data=data)
+        The tracker never writes the entry itself: every write rewrites the file with the
+        entries of all integrations, so the saver collects and spaces them.
+        """
+        RuntimeStorage.get(self.hass).entry_saver.async_request(self._entry_id, self._device)
 
     @callback
     @override
@@ -553,4 +524,5 @@ class FindMyDeviceTracker(  # pyright: ignore [reportUninitializedInstanceVariab
 
         self.async_write_ha_state()
 
-        self._update_entry()
+        # A fetch may have moved the alignment of the device.
+        self._request_entry_save()

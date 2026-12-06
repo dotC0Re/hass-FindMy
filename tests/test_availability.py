@@ -301,7 +301,11 @@ async def test_a_reloaded_tracker_catches_up_on_the_alignment_of_the_stored_matc
     fake_bluetooth: FakeBluetooth,
     accessory_factory: AccessoryFactory,
 ) -> None:
-    """The entry a reloaded device is built from trails the alignment by up to an hour."""
+    """The entry trails the alignment for hours, but a reloaded device starts up to date.
+
+    Two things see to that: unloading saves the entry (entry_saver.py), and the new tracker
+    takes over the match that the storage holds, with its address and its alignment.
+    """
     hass = platform_hass
     tag = accessory_factory(name="Tag", alignment_index=INDEX - 8)
     entry = make_config_entry(hass, {"type": "device_rolling_derived", "data": tag.to_json()})
@@ -311,7 +315,8 @@ async def test_a_reloaded_tracker_catches_up_on_the_alignment_of_the_stored_matc
         key.mac_address, manufacturer_data=separated_advertisement(key, LOW_BATTERY)
     )
     await hass.async_block_till_done()
-    # The next rotation: the alignment moves on, but the entry is saved at most once an hour.
+    # Eight indices above the entry: saved at once. The next rotation: the alignment moves
+    # on, but the entry leads to it and is not written.
     next_key = primary_key(tag, INDEX + 1)
     fake_bluetooth.advertise(
         next_key.mac_address, manufacturer_data=separated_advertisement(next_key, LOW_BATTERY)
@@ -324,9 +329,11 @@ async def test_a_reloaded_tracker_catches_up_on_the_alignment_of_the_stored_matc
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
 
+    # Unloading saved the alignment, so the device was built from an entry that is current.
+    assert entry.data["data"]["alignment_index"] == INDEX + 1
     tracker = get_state(hass, "device_tracker.findmy_tag")
+    # From the stored match; the history that would bring the address is empty.
     assert tracker.attributes["mac_address"] == next_key.mac_address
-    # The device was built from the entry, which trails; the stored match brings it up to date.
     assert tracker.attributes["alignment_index"] == INDEX + 1
 
 

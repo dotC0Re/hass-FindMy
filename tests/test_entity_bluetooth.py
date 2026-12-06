@@ -272,6 +272,9 @@ async def test_realignment_moves_only_forward_and_refreshes_only_then(  # noqa: 
     A refresh replays the Bluetooth history, which matches the same advertisements again. An
     observation behind the alignment (location reports may have aligned further ahead) must
     therefore not refresh: the replay would find it again and refresh in a loop.
+
+    The entry is not written by the tracker but by the central saver (entry_saver.py): at
+    once only for an index the saved alignment does not lead to, otherwise hours later.
     """
     hass = platform_hass
     device = _device(hass, storage)
@@ -286,13 +289,13 @@ async def test_realignment_moves_only_forward_and_refreshes_only_then(  # noqa: 
             key.mac_address, manufacturer_data=separated_advertisement(key, CRITICAL)
         )
 
-    # The same index: the alignment keeps its index, with the new time. It is saved, as the
-    # first one of this run.
+    # The same index: the alignment keeps its index, with the new time. The entry leads to
+    # it, so nothing is written.
     advertise(INDEX)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert device._alignment_index == INDEX
     assert counter.builds == 1
-    assert [data["alignment_index"] for data in counter.entry_writes] == [INDEX]
+    assert counter.entry_writes == []
 
     # A lower index: matched and shown, but neither realigned, refreshed nor saved.
     advertise(INDEX - 2)
@@ -303,15 +306,16 @@ async def test_realignment_moves_only_forward_and_refreshes_only_then(  # noqa: 
     )
     assert device._alignment_index == INDEX
     assert counter.builds == 1
-    assert len(counter.entry_writes) == 1
+    assert counter.entry_writes == []
 
-    # A higher index: realigned and refreshed at once. Saved only an hour after the last save.
+    # A higher index: realigned and refreshed at once. Not written: a restart would find the
+    # tag from the saved alignment just as well.
     advertise(INDEX + 2)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert device._alignment_index == INDEX + 2
     assert get_state(hass, TRACKER).attributes["alignment_index"] == INDEX + 2
     assert counter.builds == 2
-    assert len(counter.entry_writes) == 1
+    assert counter.entry_writes == []
 
     # Another one within the cooldown waits for its end; realignments in between collapse.
     advertise(INDEX + 3)
@@ -325,15 +329,25 @@ async def test_realignment_moves_only_forward_and_refreshes_only_then(  # noqa: 
     await virtual_clock.async_advance(hass, timedelta(seconds=60))
     assert counter.builds == 3
 
-    # An hour after the first save, the next observation saves the alignment it reached: the
-    # one the 15-minute refresh replays from the history, or the next advertisement.
-    await virtual_clock.async_advance(hass, timedelta(minutes=59))
-    advertise(INDEX + 4)
+    assert counter.entry_writes == []
+
+    # An index far above what two minutes allow, as of a tag that was found again: saved at
+    # once, because only the entry brings it back after a restart.
+    advertise(INDEX + 12)
     await hass.async_block_till_done(wait_background_tasks=True)
-    assert [data["alignment_index"] for data in counter.entry_writes] == [INDEX, INDEX + 4]
+    assert device._alignment_index == INDEX + 12
+    assert [data["alignment_index"] for data in counter.entry_writes] == [INDEX + 12]
+
+    # What follows waits again, and is saved together six hours after the first of it.
+    advertise(INDEX + 13)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await virtual_clock.async_advance(hass, timedelta(hours=5, minutes=59))
+    assert len(counter.entry_writes) == 1
+    await virtual_clock.async_advance(hass, timedelta(minutes=1))
+    assert [data["alignment_index"] for data in counter.entry_writes] == [INDEX + 12, INDEX + 13]
     entry = hass.config_entries.async_get_entry("tag-entry")
     assert entry is not None
-    assert entry.data["data"]["alignment_index"] == INDEX + 4
+    assert entry.data["data"]["alignment_index"] == INDEX + 13
 
 
 async def test_a_secondary_key_is_matched_but_never_aligns(

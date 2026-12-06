@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import heapq
 import importlib
 import struct
 import time
@@ -125,6 +126,10 @@ class VirtualClock:
         monkeypatch.setattr(device_tracker, "datetime", shifted)
         monkeypatch.setattr(device_tracker, "monotonic", self.monotonic)
         monkeypatch.setattr(presence, "datetime", shifted)
+        # Only the monotonic clock: the saver spaces its writes with it and takes every
+        # moment it compares from the devices.
+        entry_saver = importlib.import_module("custom_components.findmy.entry_saver")
+        monkeypatch.setattr(entry_saver, "monotonic", self.monotonic)
 
     async def async_advance(self, hass: HomeAssistant, delta: timedelta) -> None:
         """Let ``delta`` pass: move the clock, then run every timer that falls due in it.
@@ -132,17 +137,29 @@ class VirtualClock:
         Each timer runs at most once per call, as in pytest-homeassistant-custom-component's
         ``async_fire_time_changed``: an interval that falls due several times within ``delta``
         fires once. Tests advance in steps no longer than the intervals they rely on.
+
+        A timer that is not due yet comes ``delta`` closer, so that it runs in the call in
+        which the time it was set for is reached, however many calls that takes. Timers set
+        while the due ones run start from the new time and keep their distance.
         """
         seconds = delta.total_seconds()
         self.offset += seconds
         loop = hass.loop
         deadline = loop.time() + seconds
         scheduled = cast("list[asyncio.TimerHandle]", loop._scheduled)  # pyright: ignore[reportAttributeAccessIssue]
+        waiting: list[asyncio.TimerHandle] = []
         for handle in sorted(scheduled, key=lambda handle: handle.when()):
-            if handle.cancelled() or handle.when() > deadline:
+            if handle.cancelled():
+                continue
+            if handle.when() > deadline:
+                waiting.append(handle)
                 continue
             handle._run()
             handle.cancel()
+        for handle in waiting:
+            handle._when -= seconds
+        # The loop keeps its timers in a heap, ordered by the time just changed.
+        heapq.heapify(scheduled)
         await hass.async_block_till_done(wait_background_tasks=True)
 
 

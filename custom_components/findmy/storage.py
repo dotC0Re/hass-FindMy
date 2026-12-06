@@ -3,8 +3,9 @@
 One :class:`RuntimeStorage` exists per Home Assistant instance. It maps config entries to the
 object each of them stands for (an Apple account or a device), and owns what all entries share:
 the coordinator, the FindMy worker thread, the fetch budget of the accounts (budget.py), the
-latest location report of each device (last_reports.py) and the checkpoints of the key chains
-of rolling-key accessories (key_checkpoints.py).
+latest location report of each device (last_reports.py), the checkpoints of the key chains
+of rolling-key accessories (key_checkpoints.py) and the one place that writes devices back to
+their config entries (entry_saver.py).
 
 Accounts are stored as :class:`~.account.AccountRuntime`. The library account behind one lives
 on the worker thread and is created and closed there, see account.py.
@@ -19,6 +20,7 @@ import logging
 from typing import TYPE_CHECKING, cast
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import callback
 
 from findmy import FixedRollingKeyPairAccessory, KeyPair
 
@@ -26,6 +28,7 @@ from .account import AccountRuntime, async_local_anisette_libs
 from .budget import PersistentFetchBudget
 from .const import DOMAIN
 from .coordinator import FindMyCoordinator, FindMyDevice
+from .entry_saver import DeviceEntrySaver
 from .key_cache import CachedFindMyAccessory
 from .key_checkpoints import KeyCheckpointStore
 from .last_reports import LastReportStore
@@ -72,11 +75,16 @@ class RuntimeStorage:
         # of at its pairing. Loaded in async_setup; kept up to date by the coordinator after
         # every fetch, and here when an accessory is unloaded or Home Assistant stops.
         self.key_checkpoints: KeyCheckpointStore = KeyCheckpointStore(hass)
+        # Writes the alignment of the accessories to their config entries: collected and
+        # spaced, when an entry is unloaded and, below, when Home Assistant stops.
+        self.entry_saver: DeviceEntrySaver = DeviceEntrySaver(hass)
         self._coordinator: FindMyCoordinator = FindMyCoordinator(self._hass, self)
         self._worker: FindMyWorker | None = None
         # Also what the Bluetooth matching derived, in a setup without any account. Written by
         # the delayed save that Home Assistant flushes at its final write.
         _ = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._async_keep_all_checkpoints)
+        # Before Home Assistant's final write, which flushes its delayed save of the entries.
+        _ = hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._async_save_entries)
 
     @classmethod
     def attach(cls, hass: HomeAssistant) -> RuntimeStorage:
@@ -151,6 +159,10 @@ class RuntimeStorage:
         for entry_id, item in list(self._entries.items()):
             if isinstance(item, CachedFindMyAccessory):
                 await self.async_keep_checkpoints(entry_id, item)
+
+    @callback
+    def _async_save_entries(self, _event: Event) -> None:
+        self.entry_saver.async_save_all()
 
     def get_item(self, entry_id: str) -> StorageItem | None:
         """The object stored for a config entry, or None while the entry is not loaded."""
@@ -243,6 +255,11 @@ class RuntimeStorage:
     async def del_entry(self, entry: ConfigEntry[EntryData]) -> StorageItem:
         """Forget the object of a config entry; an account is closed on the worker."""
         item = self._entries.pop(entry.entry_id)
+
+        if not isinstance(item, AccountRuntime):
+            # The entities of the device are gone, so nobody asks for a save any more. A
+            # reload builds the device from the entry, which must not be hours behind.
+            self.entry_saver.async_save_entry(entry.entry_id)
 
         if isinstance(item, AccountRuntime):
             # A fetch with the account holds the worker for up to two minutes, and the close
