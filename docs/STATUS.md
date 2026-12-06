@@ -61,7 +61,7 @@ Last updated: 2026-12-06, after the second round of fixes for the review of the 
 | review A-7 | After a reload of a device entry the tracker starts from the local sighting stored in this run, with its attributes, address and alignment, and the battery entities show the stored local status at once. |
 | S5 (documentation) | The README says that local presence is not a security feature and why. |
 | review G15 | The manifest carries a version of the fork's own (year.month.patch, currently `2026.12.4`), so that it can be told apart from the original integration (`v0.0.1`). |
-| — | Test suite (1,055 tests), CI for tests, hassfest and HACS validation, and a check that keeps version pins consistent. |
+| — | Test suite (1,195 tests), CI for tests, hassfest and HACS validation, and a check that keeps version pins consistent. |
 
 ## Partly done
 
@@ -85,9 +85,9 @@ fetching have not been verified by this fork.
 Taken over on 2026-12-06 from PR dotC0Re/hass-FindMy#2 (myTselection), without its iCloud
 Keychain import. Changed here: the emulator is installed only if the pinned archive is not
 installed yet (Home Assistant never treats a URL requirement as installed, so it would otherwise
-need GitHub at every start), it is no development dependency (the vendored code imports it on
-first use, the tests replace it), and a failed install is forgotten so that the next attempt
-installs again. Open: the emulator is GPL-2.0-only and is imported by this GPL-3.0 integration;
+need GitHub at every start), it is no development dependency (Home Assistant's process never
+imports it, the tests run a stand-in), and a failed install is forgotten so that the next
+attempt installs again. Open: the emulator is GPL-2.0-only and is imported by this GPL-3.0 integration;
 whether its author would allow "or later" is not asked yet. Unicorn on HAOS/aarch64 is
 unverified.
 
