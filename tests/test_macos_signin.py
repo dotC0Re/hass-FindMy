@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import plistlib
 from dataclasses import dataclass, field
 from typing import Any
@@ -329,3 +330,101 @@ async def test_mobileme_refusal_after_two_factor_carries_apples_status(account, 
         assert account.login_state is LoginState.AUTHENTICATED
     finally:
         await account.close()
+
+
+# --- Debug lines ----------------------------------------------------------------------------
+
+
+def _assert_log_is_clean(text: str, account) -> None:
+    """No credential, token, identifier or value of an answer in the log."""
+    device = account._anisette._device
+    for secret in (
+        USER,
+        PASSWORD,
+        "IDMS-TOKEN",
+        "ADSID",
+        "PET",
+        "find-my-token",
+        "cookie",
+        "MARKER",
+        device.device_uuid,
+        device.local_user_uuid,
+        device.adi_id,
+        device.serial,
+        base64.b64encode(device.local_user_uuid.encode()).decode(),
+    ):
+        assert secret not in text
+
+
+async def test_debug_log_follows_the_whole_signin_by_step_and_status(account, serve, caplog):
+    mobileme = {**MOBILEME_OK, "MARKER-field": "MARKER-value"}
+    serve(
+        FakeApple(
+            rounds=[
+                Round({"ec": 0, "hsc": 409}, spd=SECOND_FACTOR_SPD),
+                Round({"ec": 0}, spd=SIGNED_IN_SPD),
+            ],
+            mobileme=mobileme,
+        )
+    )
+    with caplog.at_level(logging.DEBUG, logger=mac.__name__):
+        try:
+            assert await account.login(USER, PASSWORD) is LoginState.REQUIRE_2FA
+            await account.td_2fa_request()
+            assert await account.td_2fa_submit("123456") is LoginState.LOGGED_IN
+        finally:
+            await account.close()
+
+    text = caplog.text
+    assert "The GSA sign-in starts" in text
+    assert "the GSA sign-in (init): HTTP 200 after" in text
+    assert "the GSA sign-in (complete): HTTP 200 after" in text
+    # Apple's numeric status, and the fields of the answers by name.
+    assert "the GSA sign-in (complete): Apple's status ec=0 hsc=409" in text
+    assert "normalising the two-factor signal (hsc 409)" in text
+    assert "fields of the answer: M2, Status, spd" in text
+    assert "The GSA sign-in ended, login state REQUIRE_2FA" in text
+    assert "the MobileMe sign-in: HTTP 200 after" in text
+    assert "status 0, delegate status 0" in text
+    assert "fields of the answer: delegates, dsid, status (+1 others)" in text
+    assert "the MobileMe sign-in: accepted" in text
+    _assert_log_is_clean(text, account)
+
+
+async def test_debug_log_of_a_refused_signin_has_the_codes_but_not_apples_message(
+    account, serve, caplog
+):
+    serve(
+        FakeApple(rounds=[Round({"ec": -20101, "em": "MARKER message", "hsc": 409}, m2="missing")])
+    )
+    with caplog.at_level(logging.DEBUG, logger=mac.__name__):
+        try:
+            with pytest.raises(InvalidCredentialsError):
+                await account.login(USER, PASSWORD)
+        finally:
+            await account.close()
+
+    assert "Apple's status ec=-20101 hsc=409" in caplog.text
+    assert "The GSA sign-in ended with InvalidCredentialsError" in caplog.text
+    _assert_log_is_clean(caplog.text, account)
+
+
+async def test_debug_log_of_a_failed_mobileme_sign_in(account, serve, caplog):
+    serve(
+        FakeApple(
+            rounds=[Round({"ec": 0}, spd=SIGNED_IN_SPD)],
+            mobileme={"status": 1, "status-message": "MARKER locked", "MARKER-field": 1},
+        )
+    )
+    with caplog.at_level(logging.DEBUG, logger=mac.__name__):
+        try:
+            with pytest.raises(UnhandledProtocolError, match="status 1"):
+                await account.login(USER, PASSWORD)
+        finally:
+            await account.close()
+
+    assert "the MobileMe sign-in: HTTP 200 after" in caplog.text
+    assert "status 1, delegate status missing" in caplog.text
+    # Apple's message is in the error text for the user, not in the log.
+    assert "MARKER" not in caplog.text
+    _assert_log_is_clean(caplog.text, account)

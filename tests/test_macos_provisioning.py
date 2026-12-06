@@ -12,6 +12,7 @@ of them reaches the error. They run the real httpx client with a mock transport:
 from __future__ import annotations
 
 import base64
+import logging
 import plistlib
 from types import SimpleNamespace
 from typing import Any
@@ -142,6 +143,8 @@ def connect(session, replies: list[httpx.Response | Exception]) -> Apple:
 LOOKUP = "Looking up the provisioning URLs failed: "
 START = "Starting provisioning failed: "
 FINISH = "Finishing provisioning failed: "
+# Said after the problem when the network is the likely cause: what the user can do.
+NETWORK_HINT = "; check the internet connection of Home Assistant and try again"
 
 # (lookup, start, finish): the replies up to the one that fails, then the expected text.
 FAILURES: dict[str, tuple[list[httpx.Response | Exception], str]] = {
@@ -153,11 +156,11 @@ FAILURES: dict[str, tuple[list[httpx.Response | Exception], str]] = {
     ),
     "lookup connection error": (
         [httpx.ConnectError(f"{MARK} connection refused")],
-        LOOKUP + "the request to Apple failed (ConnectError)",
+        LOOKUP + "the request to Apple failed (ConnectError)" + NETWORK_HINT,
     ),
     "start timeout": (
         [reply(bag()), httpx.ReadTimeout(f"{MARK} timed out")],
-        START + "Apple did not answer in time (ReadTimeout)",
+        START + "Apple did not answer in time (ReadTimeout)" + NETWORK_HINT,
     ),
     "finish HTTP 500": (
         [reply(bag()), reply(start()), reply(b"MARKER error page", 500)],
@@ -165,7 +168,7 @@ FAILURES: dict[str, tuple[list[httpx.Response | Exception], str]] = {
     ),
     "finish protocol error": (
         [reply(bag()), reply(start()), httpx.RemoteProtocolError(f"{MARK} broken")],
-        FINISH + "the request to Apple failed (RemoteProtocolError)",
+        FINISH + "the request to Apple failed (RemoteProtocolError)" + NETWORK_HINT,
     ),
     # Not a property list, or not a mapping at the top
     "lookup HTML": (
@@ -507,3 +510,100 @@ async def test_routing_integer_out_of_range_fails_before_the_emulator(session, a
     with pytest.raises(_session.ProvisioningError, match="not a valid routing number"):
         await session.provision()
     adi.end_provisioning.assert_not_awaited()
+
+
+# --- Debug lines ---------------------------------------------------------------------------
+
+LOGGER = "custom_components.findmy._vendor.anisette_macos._session"
+
+
+def _assert_log_is_clean(text: str, session) -> None:
+    """Nothing of the requests or the answers may be in the log: no value, no URL, no header."""
+    assert MARK not in text
+    device = session.device
+    for identifier in (
+        device.device_uuid,
+        device.local_user_uuid,
+        device.adi_id,
+        device.serial,
+        device.client_info,
+    ):
+        assert identifier not in text
+    for value in (START_URL, FINISH_URL, LOOKUP_URL, b64(b"SPIM"), b64(b"PTM"), b64(b"TK")):
+        assert value not in text
+    assert "17106176" not in text  # the routing value itself
+
+
+async def test_debug_log_follows_the_provisioning_by_step_without_a_value(
+    session, adi, caplog
+) -> None:
+    connect(session, [reply(bag()), reply(start()), reply(finish())])
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        await session.provision()
+
+    lines = [record.getMessage() for record in caplog.records if record.name == LOGGER]
+    assert lines[0] == "Provisioning: started"
+    for step in (
+        "Looking up the provisioning URLs",
+        "Starting provisioning",
+        "Finishing provisioning",
+    ):
+        assert any(line.startswith(f"{step}: HTTP 200 after ") for line in lines), step
+    text = " | ".join(lines)
+    assert "urls: present" in text
+    assert "midStartProvisioning: present, midFinishProvisioning: present" in text
+    assert "Starting provisioning: expected fields: spim: present" in text
+    assert (
+        "Finishing provisioning: expected fields: ptm: present, tk: present, "
+        "X-Apple-I-MD-RINFO: present"
+    ) in text
+    assert "'spim' decoded, 4 bytes" in text
+    assert "Apple's status code 0" in text
+    assert lines[-1] == "Provisioning: finished, routing information applied: True"
+    _assert_log_is_clean(caplog.text, session)
+
+
+async def test_debug_log_names_a_missing_field(session, adi, caplog) -> None:
+    connect(session, [reply(bag()), reply(without(start(), "spim"))])
+    with (
+        caplog.at_level(logging.DEBUG, logger=LOGGER),
+        pytest.raises(_session.ProvisioningError, match="no 'spim'"),
+    ):
+        await session.provision()
+    assert "expected fields: spim: missing" in caplog.text
+    _assert_log_is_clean(caplog.text, session)
+
+
+@pytest.mark.parametrize(
+    ("replies", "expected"),
+    [
+        ([httpx.ReadTimeout(f"{MARK} timed out")], "no answer after"),
+        ([httpx.ConnectError(f"{MARK} refused")], "request failed after"),
+        ([reply(b"MARKER page", 503)], "HTTP 503 after"),
+    ],
+    ids=["timeout", "connection", "http-503"],
+)
+async def test_debug_log_of_a_failed_request_has_the_type_and_no_text(
+    session, adi, caplog, replies, expected
+) -> None:
+    connect(session, replies)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER), pytest.raises(_session.ProvisioningError):
+        await session.provision()
+    assert expected in caplog.text
+    _assert_log_is_clean(caplog.text, session)
+
+
+async def test_second_attempt_logs_that_the_urls_were_kept(session, adi, caplog) -> None:
+    connect(session, [reply(bag()), httpx.ReadTimeout(MARK), reply(start()), reply(finish())])
+    with pytest.raises(_session.ProvisioningError):
+        await session.provision()
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        await session.provision()
+    assert "kept from an earlier attempt" in caplog.text
+
+
+def test_device_repr_hides_the_identifiers() -> None:
+    device = Device()
+    text = f"{device!r} {device}"
+    for identifier in (device.device_uuid, device.local_user_uuid, device.adi_id, device.serial):
+        assert identifier not in text

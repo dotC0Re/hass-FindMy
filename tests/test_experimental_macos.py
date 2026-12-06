@@ -1,4 +1,4 @@
-# pyright: basic, reportAttributeAccessIssue=false, reportArgumentType=false
+# pyright: basic, reportAttributeAccessIssue=false, reportArgumentType=false, reportOptionalMemberAccess=false
 """Offline boundary tests: no Apple executable or account is required."""
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
+import locale
 import logging
 import os
 import plistlib
@@ -1134,5 +1135,417 @@ async def test_emulator_deadline_is_an_emulator_error_with_its_own_text(binary, 
     with pytest.raises(mac.MacOSEmulatorError) as error:
         _ = await provider.get_headers("ignored", "ignored")
 
-    assert str(error.value) == f"The macOS ADI emulator failed ({deadline})"
+    assert str(error.value).startswith(f"The macOS ADI emulator failed ({deadline}) while it")
+    assert "docs/EXPERIMENTAL_MACOS.md" in str(error.value)
     await provider.close()
+
+
+# --- The locale sent to Apple (E-15) -------------------------------------------------------
+
+
+@pytest.fixture
+def host_locale(monkeypatch):
+    def use(value):
+        mac._host_locale.cache_clear()
+
+        def getlocale(*_args):
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        monkeypatch.setattr(locale, "getlocale", getlocale)
+
+    yield use
+    mac._host_locale.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        (("de_DE", "UTF-8"), "de_DE"),
+        (("en_US", "UTF-8"), "en_US"),
+        (("pt_BR", "ISO8859-1"), "pt_BR"),
+        (("fil_PH", "UTF-8"), "fil_PH"),
+        (("C", "UTF-8"), "en_US"),  # LANG=C.UTF-8 in a container
+        (("C", None), "en_US"),
+        ((None, None), "en_US"),
+        (("German_Germany", "cp1252"), "en_US"),  # a Windows locale name
+        (("de", "UTF-8"), "en_US"),  # no region
+        (("DE_de", "UTF-8"), "en_US"),
+        (("de_DE.UTF-8", None), "en_US"),
+        (("de_DE\nX-Injected: 1", None), "en_US"),
+        (ValueError("unknown locale: x"), "en_US"),
+    ],
+    ids=repr,
+)
+async def test_locale_sent_to_apple_is_the_hosts_only_in_the_form_language_region(
+    binary, emulator, host_locale, host, expected
+):
+    host_locale(host)
+    provider = mac.MacOSAnisetteProvider(binary)
+    headers = await provider.get_headers("ignored", "ignored")
+    assert headers["X-Apple-Locale"] == headers["loc"] == expected
+    await provider.close()
+
+
+async def test_locale_is_computed_once(binary, emulator, host_locale, monkeypatch):
+    host_locale(("de_DE", "UTF-8"))
+    provider = mac.MacOSAnisetteProvider(binary)
+    first = await provider.get_headers("ignored", "ignored")
+    hits = mac._host_locale.cache_info().hits
+    monkeypatch.setattr(locale, "getlocale", lambda *_args: ("fr_FR", "UTF-8"))
+    second = await provider.get_headers("ignored", "ignored")
+    assert first["loc"] == second["loc"] == "de_DE"
+    assert mac._host_locale.cache_info().hits > hits
+    await provider.close()
+
+
+# --- The status record of the provider -----------------------------------------------------
+
+
+async def test_status_of_a_new_provider_that_is_already_provisioned(binary, emulator):
+    provider = mac.MacOSAnisetteProvider(binary)
+    assert provider.status == mac.MacOSProviderStatus(restored=False)
+    _ = await provider.get_headers("ignored", "ignored")
+    status = provider.status
+    assert status.restored is False
+    assert status.provisioned is True
+    assert (status.provisionings, status.header_requests, status.header_failures) == (0, 1, 0)
+    assert status.last_header_at is not None
+    assert status.last_header_at.tzinfo is not None
+    assert status.last_header_duration is not None
+    assert status.last_failure is None
+    await provider.close()
+
+
+async def test_status_counts_a_provisioning_and_its_duration(binary, emulator):
+    provider = mac.MacOSAnisetteProvider(binary)
+    provider._session.is_provisioned = AsyncMock(return_value=False)
+    provider._session.provision = AsyncMock()
+    _ = await provider.get_headers("ignored", "ignored")
+    _ = await provider.get_headers("ignored", "ignored")
+    status = provider.status
+    assert status.provisioned is True
+    assert status.provisionings == 2  # the stand-in says "not provisioned" both times
+    assert status.last_provisioning_duration is not None
+    assert status.header_requests == 2
+    await provider.close()
+
+
+async def test_status_of_a_restored_provider_says_so(binary, emulator):
+    provider = mac.MacOSAnisetteProvider(binary)
+    state = provider.to_json()
+    await provider.close()
+    restored = mac.MacOSAnisetteProvider.from_json(state, binary=binary)
+    assert restored.status.restored is True
+    assert restored.status.provisioned is None  # the emulator has not been asked yet
+    await restored.close()
+
+
+APPLE_503 = "Starting provisioning failed: Apple answered with HTTP 503"
+
+
+@pytest.mark.parametrize(
+    ("failure", "step", "text"),
+    [
+        (
+            _session.ProvisioningError(APPLE_503),
+            "provisioning",
+            f"Experimental macOS Anisette: {APPLE_503}",
+        ),
+        (
+            ValueError("secret detail"),
+            "provisioning",
+            "Experimental macOS Anisette failed during provisioning: ValueError",
+        ),
+    ],
+    ids=["apple", "other"],
+)
+async def test_status_keeps_the_latest_failure_with_a_fixed_text(
+    binary, emulator, failure, step, text
+):
+    provider = mac.MacOSAnisetteProvider(binary)
+    provider._session.is_provisioned = AsyncMock(return_value=False)
+    provider._session.provision = AsyncMock(side_effect=failure)
+    with pytest.raises(mac.MacOSBackendError):
+        _ = await provider.get_headers("ignored", "ignored")
+    status = provider.status
+    assert status.header_failures == 1
+    assert status.header_requests == 0
+    assert status.provisioned is False
+    assert status.last_failure is not None
+    assert (status.last_failure.step, status.last_failure.text) == (step, text)
+    assert status.last_failure.at.tzinfo is not None
+    assert "secret" not in status.last_failure.text
+    # The next success leaves the failure in place: it is the latest one.
+    provider._session.provision = AsyncMock()
+    _ = await provider.get_headers("ignored", "ignored")
+    assert provider.status.header_requests == 1
+    assert provider.status.last_failure == status.last_failure
+    await provider.close()
+
+
+async def test_status_names_the_emulator_step_and_the_one_time_password_step(binary, emulator):
+    provider = mac.MacOSAnisetteProvider(binary)
+    provider._session.is_provisioned = AsyncMock(side_effect=RuntimeError("secret"))
+    with pytest.raises(mac.MacOSEmulatorError):
+        _ = await provider.get_headers("ignored", "ignored")
+    assert provider.status.last_failure.step == "emulator start"
+    assert provider.status.last_failure.text.startswith(
+        "The macOS ADI emulator failed (RuntimeError)"
+    )
+    provider._session.is_provisioned = AsyncMock(return_value=True)
+    provider._session.request_otp = AsyncMock(side_effect=OSError("secret"))
+    with pytest.raises(mac.MacOSBackendError):
+        _ = await provider.get_headers("ignored", "ignored")
+    assert provider.status.last_failure.step == "one-time password"
+    assert provider.status.header_failures == 2
+    await provider.close()
+
+
+# --- Debug lines ---------------------------------------------------------------------------
+
+
+def _assert_provider_log_is_clean(text, provider, binary):
+    device = provider._device
+    for secret in (
+        device.device_uuid,
+        device.local_user_uuid,
+        device.adi_id,
+        device.serial,
+        base64.b64encode(device.local_user_uuid.encode()).decode(),
+        base64.b64encode(b"otp").decode(),
+        base64.b64encode(b"machine-id").decode(),
+        str(binary.parent),
+    ):
+        assert secret not in text
+
+
+async def test_debug_log_of_the_provider_has_steps_and_durations_but_no_identity(
+    binary, emulator, caplog
+):
+    with caplog.at_level(logging.DEBUG, logger=mac.__name__):
+        provider = mac.MacOSAnisetteProvider(binary)
+        provider._session.is_provisioned = AsyncMock(return_value=False)
+        provider._session.provision = AsyncMock()
+        _ = await provider.get_headers("ignored", "ignored", with_client_info=True)
+        state = provider.to_json()
+        restored = mac.MacOSAnisetteProvider.from_json(state, binary=binary)
+
+    text = caplog.text
+    assert "made a new identity" in text
+    assert "macOS ADI binary: found, 17 bytes, SHA-256 matches: True" in text
+    assert "device provisioned: False" in text
+    assert "provisioning the device with Apple" in text
+    assert "provisioning finished after" in text
+    assert "headers made in" in text
+    assert "with client info: True" in text
+    assert "restored a saved identity, daemon state" in text
+    _assert_provider_log_is_clean(text, provider, binary)
+    await provider.close()
+    await restored.close()
+
+
+async def test_debug_log_of_a_failed_header_request(binary, emulator, caplog):
+    provider = mac.MacOSAnisetteProvider(binary)
+    provider._session.is_provisioned = AsyncMock(return_value=False)
+    provider._session.provision = AsyncMock(
+        side_effect=_session.ProvisioningError(
+            "Starting provisioning failed: Apple rejected it (code -1)"
+        )
+    )
+    with caplog.at_level(logging.DEBUG, logger=mac.__name__), pytest.raises(mac.MacOSBackendError):
+        _ = await provider.get_headers("ignored", "ignored")
+    assert "header request failed during provisioning after" in caplog.text
+    assert "Apple rejected it (code -1)" in caplog.text
+    _assert_provider_log_is_clean(caplog.text, provider, binary)
+    await provider.close()
+
+
+def test_debug_log_of_the_binary_check_names_no_path(tmp_path, binary, caplog):
+    with caplog.at_level(logging.DEBUG, logger=mac.__name__):
+        mac.validate_binary(binary)
+        with pytest.raises(mac.MacOSBinaryError):
+            mac.validate_binary(tmp_path / "missing")
+        binary.write_bytes(b"other")
+        with pytest.raises(mac.MacOSBinaryError):
+            mac.validate_binary(binary)
+    assert "found, 17 bytes, SHA-256 matches: True" in caplog.text
+    assert "not found or not readable (FileNotFoundError)" in caplog.text
+    assert "found, 5 bytes, SHA-256 matches: False" in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+async def test_debug_log_of_the_preflight_follows_each_install(hass, ha_installer, caplog):
+    ha_installer.fail = {mac.MACOS_REQUIREMENT}
+    with caplog.at_level(logging.DEBUG, logger=mac.__name__):
+        with pytest.raises(mac.MacOSRequirementsError):
+            await mac.async_ensure_binary(hass)
+        ha_installer.fail = set()
+        await mac.async_ensure_binary(hass)
+    text = caplog.text
+    assert "macOS preflight: checking the binary, then the emulator" in text
+    assert "installed from the pinned archive: False; installing is disabled: False" in text
+    assert "install attempt 1 (failed so far: 0 of at most 3) started" in text
+    assert "install attempt 1 failed after" in text
+    assert "install attempt 2 (failed so far: 1 of at most 3) started" in text
+    assert "install attempt 2 succeeded after" in text
+    assert "unicorn held at" in text
+    assert "macOS preflight: passed" in text
+    assert str(hass.config.config_dir) not in text
+
+
+async def test_preflight_status_counts_failures_and_keeps_the_fixed_text(hass, ha_installer):
+    assert mac.preflight_status(hass) == mac.PreflightStatus(0, 3, None)
+    ha_installer.fail = {mac.MACOS_REQUIREMENT}
+    for _ in range(3):
+        with pytest.raises(mac.MacOSBackendError):
+            await mac.async_ensure_binary(hass)
+    status = mac.preflight_status(hass)
+    assert status.failed_installs == 3
+    assert status.last_install_failure is not None
+    assert status.last_install_failure.startswith(
+        "Installing the optional macOS ADI emulator failed 3"
+    )
+
+
+# --- certifi (rest of E-1) -----------------------------------------------------------------
+
+
+@pytest.fixture
+def certifi_upgrade(hass, ha_installer, monkeypatch):
+    """The emulator's install upgrades certifi, as `uv pip install --upgrade` may."""
+    versions = {"certifi": "2025.4.26", "unicorn": "2.1.4", "macos-adi-emulator": "0.1.0"}
+    monkeypatch.setattr(mac, "installed_version", versions.get)
+    recorded = ha_requirements._install_requirements_if_missing
+
+    def install(requirements, kwargs):
+        for requirement in requirements:
+            if requirement == mac.MACOS_REQUIREMENT:
+                versions["certifi"] = "2026.1.1"
+            elif requirement.startswith("certifi=="):
+                versions["certifi"] = requirement.removeprefix("certifi==")
+        return recorded(requirements, kwargs)
+
+    monkeypatch.setattr(ha_requirements, "_install_requirements_if_missing", install)
+    return versions
+
+
+async def test_certifi_is_put_back_after_the_emulator_upgraded_it(
+    hass, ha_installer, certifi_upgrade, caplog
+):
+    with caplog.at_level(logging.DEBUG, logger=mac.__name__):
+        await mac.async_ensure_binary(hass)
+    assert ha_installer.runs == [
+        [mac.MACOS_REQUIREMENT],
+        [mac._UNICORN_REQUIREMENT],
+        ["certifi==2025.4.26"],
+    ]
+    assert certifi_upgrade["certifi"] == "2025.4.26"
+    assert "changed certifi from 2025.4.26 to 2026.1.1, putting it back" in caplog.text
+    assert "certifi is at 2025.4.26 again" in caplog.text
+
+
+async def test_certifi_that_stayed_is_not_installed_again(hass, ha_installer, monkeypatch):
+    monkeypatch.setattr(mac, "installed_version", lambda name: "2025.4.26")
+    await mac.async_ensure_binary(hass)
+    assert ha_installer.runs == [[mac.MACOS_REQUIREMENT], [mac._UNICORN_REQUIREMENT]]
+
+
+async def test_certifi_that_was_not_installed_is_left_alone(hass, ha_installer, monkeypatch):
+    monkeypatch.setattr(
+        mac,
+        "installed_version",
+        lambda name: "2026.1.1" if name == "certifi" and ha_installer.runs else None,
+    )
+    await mac.async_ensure_binary(hass)
+    assert ha_installer.runs == [[mac.MACOS_REQUIREMENT], [mac._UNICORN_REQUIREMENT]]
+
+
+async def test_failing_certifi_hold_warns_and_does_not_block_the_backend(
+    hass, ha_installer, certifi_upgrade, caplog
+):
+    ha_installer.fail = {"certifi==2025.4.26"}
+    with caplog.at_level(logging.WARNING, logger=mac.__name__):
+        await mac.async_ensure_binary(hass)
+    assert "Could not put certifi back to 2025.4.26" in caplog.text
+    assert "stays at 2026.1.1" in caplog.text
+    assert "certifi==2025.4.26" not in _manager(hass).install_failure_history
+    # The failed install count of the emulator is not touched by the hold.
+    assert mac.preflight_status(hass).failed_installs == 0
+
+
+async def test_certifi_hold_runs_once_per_install_and_not_on_a_failed_install(
+    hass, ha_installer, certifi_upgrade
+):
+    ha_installer.fail = {mac.MACOS_REQUIREMENT}
+    with pytest.raises(mac.MacOSRequirementsError):
+        await mac.async_ensure_binary(hass)
+    assert ha_installer.runs == [[mac.MACOS_REQUIREMENT]]
+
+
+def test_installed_version_reads_metadata_and_hides_odd_values(monkeypatch):
+    assert mac.installed_version("findmy") == importlib.metadata.version("findmy")
+    assert mac.installed_version("a-distribution-that-does-not-exist") is None
+    monkeypatch.setattr(mac.importlib.metadata, "version", lambda _name: "1.0\nSECRET")
+    assert mac.installed_version("anything") == "unreadable"
+
+    def damaged(_name):
+        msg = "secret"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(mac.importlib.metadata, "version", damaged)
+    assert mac.installed_version("anything") == "unreadable"
+
+
+# --- Error texts say what to do ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "reason"),
+    [
+        ("adi.host_uuid", "abcd", "'host_uuid' has the wrong length"),
+        ("adi.host_uuid", "zz" * 16, "'host_uuid' is not hexadecimal"),
+        ("adi.host_uuid", None, "'host_uuid' is missing or not text"),
+        ("adi.files", [], "'files' is missing or not a mapping"),
+        ("adi.files", {"/adi.pb": "not base64!"}, "a file in 'files' is not valid base64"),
+        ("adi.routing_information", True, "'routing_information' is not a valid number"),
+        ("adi.identifier", "another-device", "it belongs to another device"),
+        ("adi.version", 2, "it was not written by this backend or has another version"),
+        ("adi_pb", "not base64!", "'adi_pb' is missing or not valid base64"),
+        ("device.serial", "", "'serial' is missing or not text"),
+        ("device", "not-a-mapping", "'device' is missing or not a mapping"),
+        ("type", "aniLocal", "it is not of this backend"),
+        ("version", 2, "it has another version"),
+    ],
+)
+async def test_damaged_state_error_names_the_part_that_is_wrong(
+    binary, emulator, key, value, reason
+):
+    provider = mac.MacOSAnisetteProvider(binary)
+    state = _damage(provider.to_json(), key, value)
+    await provider.close()
+    with pytest.raises(mac.MacOSStateError) as error:
+        mac.MacOSAnisetteProvider.from_json(state, binary=binary)
+    assert reason in str(error.value)
+    for secret in (provider._device.serial, provider._device.device_uuid, provider._device.adi_id):
+        assert secret not in str(error.value)
+
+
+def test_binary_error_texts_say_what_to_do(tmp_path):
+    path = tmp_path / "CoreADI.x86_64"
+    with pytest.raises(mac.MacOSBinaryError) as missing:
+        mac.validate_binary(path)
+    assert "FileNotFoundError" in str(missing.value)
+    assert "Place the supported macOS ADI binary there" in str(missing.value)
+    path.write_bytes(b"wrong")
+    with pytest.raises(mac.MacOSBinaryError) as wrong:
+        mac.validate_binary(path)
+    assert "Replace it with the supported file" in str(wrong.value)
+
+
+async def test_closed_provider_says_to_reload_the_entry(binary, emulator):
+    provider = mac.MacOSAnisetteProvider(binary)
+    await provider.close()
+    with pytest.raises(mac.MacOSBackendError, match="reload the entry"):
+        _ = await provider.get_headers("ignored", "ignored")
