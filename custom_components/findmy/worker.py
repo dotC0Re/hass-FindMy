@@ -105,8 +105,10 @@ def notify_job_start(callback: Callable[[], object]) -> Generator[None]:
     """Call ``callback`` when a job submitted inside this block starts on the worker.
 
     The callback runs on the event loop that submitted the job, soon after the job got its
-    turn and before its result arrives there. It is not called for a job that never started:
-    cancelled while it waited in the queue, or rejected because the worker was not running.
+    turn and before its result arrives there, also when the job is over before its caller
+    starts to wait. It runs once; if it raises, that is logged and changes nothing else. It is
+    not called for a job that never started: cancelled while it waited in the queue, or
+    rejected because the worker was not running.
 
     A context variable instead of a parameter of :meth:`FindMyWorker.run`, so that it also
     reaches the job of a caller that submits it through another layer (account.py). It does
@@ -117,6 +119,48 @@ def notify_job_start(callback: Callable[[], object]) -> Generator[None]:
         yield
     finally:
         _job_start_callback.reset(token)
+
+
+@final
+class _StartReport:
+    """Hand the start of one job to the caller's loop: once, and before the job's result.
+
+    The worker queues the report on the caller's loop when the job gets its turn. Queueing
+    alone does not put it before the result. A job can be over before its caller starts to
+    wait for it (a job that fails at once, a busy caller); the future the caller awaits is
+    then done at once, the caller goes on without a turn of its loop, and the queued report
+    would arrive after the result. So the caller also delivers the report itself as soon as
+    its wait ends; whichever of the two comes first reports, the other finds it done.
+    """
+
+    def __init__(self, callback: Callable[[], object], caller: asyncio.AbstractEventLoop) -> None:
+        self._callback = callback
+        self._caller = caller
+        # Written on the worker thread before the job's result exists, read on the caller's
+        # loop: a caller that has seen the result sees this too.
+        self._started = False
+        # Only touched on the caller's loop.
+        self._delivered = False
+
+    def job_started(self) -> None:
+        """Note that the job got its turn and queue the report. Called on the worker thread."""
+        self._started = True
+        try:
+            _ = self._caller.call_soon_threadsafe(self.deliver)
+        except RuntimeError:
+            # The caller's loop is closed; there is nobody left to tell.
+            _LOGGER.debug("Could not report the start of a job to a closed loop")
+
+    def deliver(self) -> None:
+        """Report the start if the job started and nobody reported it yet. Caller's loop only."""
+        if not self._started or self._delivered:
+            return
+        self._delivered = True
+        try:
+            _ = self._callback()
+        except Exception:
+            # The report is a side channel: its failure must not replace the job's result.
+            _LOGGER.exception("Reporting the start of a job failed")
 
 
 class _State(enum.Enum):
@@ -195,17 +239,18 @@ class FindMyWorker:
         semantics of ``timeout``, cancellation and stopping.
         """
         self._reject_worker_thread("run")
-        started = self._start_notifier(_job_start_callback.get())
+        callback = _job_start_callback.get()
+        report = None if callback is None else _StartReport(callback, asyncio.get_running_loop())
         with self._state_lock:
             loop = self._require_running()
-            job = self._execute(factory, timeout, started)
+            job = self._execute(factory, timeout, None if report is None else report.job_started)
             try:
                 future = asyncio.run_coroutine_threadsafe(job, loop)
             except BaseException:
                 job.close()
                 raise
         try:
-            return await asyncio.wrap_future(future)
+            return await self._wait(future, report)
         except asyncio.CancelledError:
             # The caller was not cancelled, so the job was cancelled by the shutdown.
             # Reporting that as CancelledError would make the caller believe it was
@@ -295,20 +340,16 @@ class FindMyWorker:
             raise RuntimeError(msg)
 
     @staticmethod
-    def _start_notifier(callback: Callable[[], object] | None) -> Callable[[], None] | None:
-        """Make the function the worker calls to hand ``callback`` to the caller's loop."""
-        if callback is None:
-            return None
-        caller = asyncio.get_running_loop()
-
-        def started() -> None:
-            try:
-                _ = caller.call_soon_threadsafe(callback)
-            except RuntimeError:
-                # The caller's loop is closed; there is nobody left to tell.
-                _LOGGER.debug("Could not report the start of a job to a closed loop")
-
-        return started
+    async def _wait[T](future: concurrent.futures.Future[T], report: _StartReport | None) -> T:
+        """Wait for a submitted job on the caller's loop; report its start before its outcome."""
+        try:
+            return await asyncio.wrap_future(future)
+        finally:
+            # Also when the wait ends with an error or a cancellation: a job that started
+            # counts as started, however it ended. See _StartReport for why the report
+            # queued by the worker is not enough.
+            if report is not None:
+                report.deliver()
 
     async def _execute[T](
         self,
@@ -317,8 +358,8 @@ class FindMyWorker:
         started: Callable[[], None] | None = None,
     ) -> T:
         async with self._job_lock:
-            # Before the result can be handed back: both go through call_soon_threadsafe to
-            # the caller's loop, which runs them in this order.
+            # Before the job can produce a result, so that a caller who sees the result also
+            # sees that the job started.
             if started is not None:
                 started()
             async with asyncio.timeout(limit):

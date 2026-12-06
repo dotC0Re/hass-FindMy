@@ -10,6 +10,7 @@ nothing was left unclosed: no never-awaited coroutines, open loops or aiohttp se
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import gc
 import logging
 import sys
@@ -525,6 +526,90 @@ async def test_job_start_is_reported_for_a_job_that_fails(worker: FindMyWorker) 
         await worker.run(job)
 
     assert started.is_set()
+
+
+@pytest.fixture
+def job_finishes_before_the_caller_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let every job finish on the worker before its caller starts to wait for it.
+
+    Normally the caller waits first. Under load the worker can be faster: the job is over
+    before the caller reaches ``asyncio.wrap_future``. Then the future the caller awaits is
+    done at once (``_chain_future`` copies a finished result directly when it is called on the
+    destination's own loop), so the caller goes on without a turn of its loop, and a start
+    report that is only queued on that loop arrives after the result. Holding the caller here
+    until the job is over makes that order certain instead of rare.
+    """
+    wrap_future = asyncio.wrap_future
+
+    def wait_then_wrap(
+        future: concurrent.futures.Future[object],
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> asyncio.Future[object]:
+        _ = concurrent.futures.wait([future], timeout=5)
+        assert future.done()
+        return wrap_future(future, loop=loop)
+
+    monkeypatch.setattr(asyncio, "wrap_future", wait_then_wrap)
+
+
+@pytest.mark.usefixtures("job_finishes_before_the_caller_waits")
+async def test_job_start_is_reported_before_the_result_of_a_job_that_is_already_over(
+    worker: FindMyWorker,
+) -> None:
+    events: list[str] = []
+
+    async def job() -> str:
+        return "done"
+
+    with notify_job_start(lambda: events.append("started")):
+        result = await worker.run(job)
+    events.append(result)
+    # Whatever was queued on this loop for the report has run by now; it must not report twice.
+    await asyncio.sleep(0.01)
+
+    assert events == ["started", "done"]
+
+
+@pytest.mark.usefixtures("job_finishes_before_the_caller_waits")
+async def test_job_start_is_reported_before_the_error_of_a_job_that_is_already_over(
+    worker: FindMyWorker,
+) -> None:
+    events: list[str] = []
+
+    async def job() -> None:
+        msg = "failed"
+        raise ValueError(msg)
+
+    with notify_job_start(lambda: events.append("started")):
+        try:
+            await worker.run(job)
+        except ValueError:
+            events.append("failed")
+    await asyncio.sleep(0.01)
+
+    assert events == ["started", "failed"]
+
+
+async def test_failing_start_report_does_not_change_the_result_of_the_job(
+    worker: FindMyWorker, caplog: pytest.LogCaptureFixture
+) -> None:
+    def report() -> None:
+        msg = "the report failed"
+        raise RuntimeError(msg)
+
+    async def job() -> str:
+        return "done"
+
+    with notify_job_start(report):
+        assert await worker.run(job) == "done"
+    await asyncio.sleep(0.01)
+
+    failures = [r for r in caplog.records if r.name == "custom_components.findmy.worker"]
+    assert len(failures) == 1
+    assert failures[0].levelno == logging.ERROR
+    assert failures[0].exc_info is not None
+    assert failures[0].exc_info[0] is RuntimeError
 
 
 async def test_job_cancelled_in_the_queue_is_never_reported_as_started(
