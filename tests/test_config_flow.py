@@ -13,6 +13,9 @@ import asyncio
 import base64
 import contextlib
 import copy
+import gc
+import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -45,6 +48,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import AbortFlow
 
 from custom_components.findmy import anisette_libs, config_flow
+from custom_components.findmy import experimental_macos as mac
+from custom_components.findmy._vendor.anisette_macos import macos as vendored_macos
 from custom_components.findmy.account import without_password
 from custom_components.findmy.anisette_libs import (
     AnisetteLibsChecksumError,
@@ -52,7 +57,13 @@ from custom_components.findmy.anisette_libs import (
     anisette_libs_path,
 )
 from custom_components.findmy.const import DOMAIN
-from custom_components.findmy.experimental_macos import MacOSBackendError
+from custom_components.findmy.experimental_macos import (
+    MacOSBackendError,
+    MacOSBinaryError,
+    MacOSEmulatorError,
+    MacOSRequirementsError,
+    MacOSStateError,
+)
 
 from .offline import FakeDownload, install_network_guard, make_library_archive
 
@@ -2033,3 +2044,454 @@ async def test_experimental_reauth_defaults_to_saved_backend_and_preserves_ident
     assert restored["anisette"] == original["anisette"]
     assert restored["login"] == {"state": LoginState.LOGGED_OUT.value, "data": {}}
     assert factory.from_json.call_args.kwargs["anisette_libs_path"] == binary
+
+
+#############################################
+### Review of the macOS backend: E-5, E-7, ###
+### E-8 and E-17                           ###
+#############################################
+
+MACOS_STATE = {
+    "type": mac.MACOS_TYPE,
+    "version": 1,
+    "device": {
+        "clientInfo": "<MacBookPro16,2> <Mac OS X;26.0;25A354> <com.apple.AuthKit/1>",
+        "userAgent": "akd/1.0 CFNetwork/1.0",
+        "UUID": "MAC-DEVICE-UUID",
+        "identifier": "MAC-ADI-ID",
+        "localUUID": "MAC-LOCAL-UUID",
+        "serial": "C02TESTSERIAL",
+    },
+    "adi_pb": None,
+}
+
+
+def macos_input(anisette_url: str | None = None) -> dict:
+    info = login_input(anisette_url=anisette_url)
+    info["advanced_options"]["experimental_macos"] = True
+    return info
+
+
+def suggested_option(result, name: str) -> object:
+    """The value a login form suggests for a field of its advanced options."""
+    advanced = result["data_schema"].schema["advanced_options"]
+    for key in advanced.schema.schema:
+        if key == name:
+            return (key.description or {}).get("suggested_value")
+    msg = f"the form has no field {name}"
+    raise AssertionError(msg)
+
+
+@pytest.fixture
+def fake_binary(hass, monkeypatch) -> Path:
+    """A stand-in for Apple's binary where the integration looks for it, accepted by its hash.
+
+    The emulator counts as installed and the installer must not run. Nothing reaches Apple:
+    the network guard of this file is active.
+    """
+    path = mac.binary_path(hass)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"fake-macos-binary")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(mac, "BINARY_SHA256", digest)
+    monkeypatch.setattr(vendored_macos, "_BINARY_SHA256", digest)
+    monkeypatch.setattr(mac, "emulator_installed", lambda: True)
+    monkeypatch.setattr(
+        mac, "async_process_requirements", AsyncMock(side_effect=AssertionError("installer ran"))
+    )
+    return path
+
+
+@pytest.fixture
+def macos_backend(monkeypatch, tmp_path):
+    """The experimental backend with the binary in place; accounts are mocks.
+
+    ``state["create_error"]`` is raised when the account is created (the emulator starts
+    there), ``state["login_error"]`` by its sign-in. ``state["ensure"]`` is the preparation.
+    """
+    state: dict = {"create_error": None, "login_error": None, "accounts": []}
+    state["ensure"] = AsyncMock(return_value=tmp_path / "CoreADI.x86_64")
+    monkeypatch.setattr(config_flow, "async_ensure_binary", state["ensure"])
+    monkeypatch.setattr(config_flow, "MacOSAnisetteProvider", MagicMock())
+
+    def create(*_args, **_kwargs):
+        if state["create_error"] is not None:
+            raise state["create_error"]
+        account = make_account(login_error=state["login_error"])
+        saved = copy.deepcopy(ACCOUNT_JSON)
+        saved["anisette"] = copy.deepcopy(MACOS_STATE)
+        account.to_json = MagicMock(return_value=saved)
+        state["accounts"].append(account)
+        return account
+
+    factory = MagicMock(side_effect=create)
+    factory.from_json = MagicMock(side_effect=create)
+    monkeypatch.setattr(config_flow, "MacOSAppleAccount", factory)
+    return state
+
+
+# How each failure of the experimental backend reaches the flow, and the error it must show.
+# "ensure": the preparation (binary check and emulator install), "create": creating the
+# account, which starts the emulator, "login": the sign-in, after Apple was contacted.
+MACOS_FAILURES = [
+    pytest.param("ensure", MacOSBinaryError("binary"), "macos_binary_invalid", id="binary"),
+    # Raised as the base class by experimental_macos.py before review finding E-8 was fixed.
+    pytest.param("ensure", MacOSBackendError("binary"), "macos_binary_invalid", id="bare-ensure"),
+    pytest.param(
+        "ensure", MacOSRequirementsError("install"), "macos_requirements_unavailable", id="install"
+    ),
+    pytest.param("ensure", MacOSEmulatorError("import"), "macos_emulator_failed", id="emulator"),
+    pytest.param("create", MacOSEmulatorError("start"), "macos_emulator_failed", id="start"),
+    # "macOS ADI initialization failed (...)" was raised as the base class before E-8.
+    pytest.param("create", MacOSBackendError("init"), "macos_emulator_failed", id="bare-create"),
+    pytest.param("create", MacOSStateError("state"), "macos_state_invalid", id="state"),
+    pytest.param("login", MacOSBackendError("refused"), "macos_anisette_failed", id="apple"),
+]
+
+
+def _fail(macos_backend: dict, where: str, error: Exception) -> None:
+    if where == "ensure":
+        macos_backend["ensure"].side_effect = error
+    else:
+        macos_backend[f"{where}_error"] = error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("where", "error", "expected"), MACOS_FAILURES)
+async def test_each_macos_failure_has_its_own_form_error(
+    hass, macos_backend, libs, where, error, expected
+):
+    """E-8: a local failure must not read as a failed registration with Apple, nor the reverse."""
+    _fail(macos_backend, where, error)
+
+    result = await make_flow(hass).async_step_acc_login(macos_input())
+
+    assert result["errors"] == {"base": expected}
+    assert result["type"] == "form"
+    assert libs.calls == 0
+    if where != "ensure":
+        # What went wrong is part of the text, for those errors that quote it.
+        assert (result.get("description_placeholders") or {})["apple_message"] == str(error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "error", "expected"), MACOS_FAILURES)
+async def test_failed_macos_attempt_keeps_the_remote_server_in_the_form(
+    hass, macos_backend, failure, error, expected
+):
+    """E-7: the stored URL stays suggested whatever the macOS attempt ended in.
+
+    Otherwise unticking the option and submitting the form as it is would move the account to
+    the integrated provider, which the user did not ask for (finding G7).
+    """
+    entry = add_account_entry(hass, account_data=stored_account(REMOTE_ANISETTE))
+    flow = reauth_flow(hass, entry)
+    _fail(macos_backend, failure, error)
+
+    result = await flow.async_step_reauth_confirm(macos_input())
+
+    assert result["errors"] == {"base": expected}
+    assert suggested_anisette_url(result) == REMOTE_URL
+    assert suggested_option(result, "experimental_macos") is True
+
+
+@pytest.mark.asyncio
+async def test_macos_conflict_and_slow_preparation_keep_the_remote_server_in_the_form(
+    hass, macos_backend, monkeypatch
+):
+    entry = add_account_entry(hass, account_data=stored_account(REMOTE_ANISETTE))
+    flow = reauth_flow(hass, entry)
+
+    # Ticked, with the pre-filled URL left in place.
+    result = await flow.async_step_reauth_confirm(macos_input(anisette_url=REMOTE_URL))
+    assert result["errors"] == {"base": "macos_remote_conflict"}
+    assert suggested_anisette_url(result) == REMOTE_URL
+    assert suggested_option(result, "experimental_macos") is True
+
+    # The URL cleared, and the emulator still being installed.
+    release = asyncio.Event()
+
+    async def slow(_hass):
+        await release.wait()
+        return mac.binary_path(hass)
+
+    macos_backend["ensure"].side_effect = slow
+    monkeypatch.setattr(config_flow, "_MACOS_PREPARE_TIMEOUT", 0.01)
+    result = await flow.async_step_reauth_confirm(macos_input())
+    assert result["errors"] == {"base": "macos_requirements_unavailable"}
+    assert suggested_anisette_url(result) == REMOTE_URL
+    release.set()
+
+
+@pytest.mark.asyncio
+async def test_unticking_macos_after_a_failure_goes_back_to_the_remote_server(
+    hass, macos_backend, library, libs
+):
+    """The way out of a failed macOS attempt, with the form as it comes back."""
+    entry = add_account_entry(hass, account_data=stored_account(REMOTE_ANISETTE))
+    flow = reauth_flow(hass, entry)
+    macos_backend["ensure"].side_effect = MacOSBinaryError("binary")
+    result = await flow.async_step_reauth_confirm(macos_input())
+    assert result["errors"] == {"base": "macos_binary_invalid"}
+
+    info = login_input(anisette_url=suggested_anisette_url(result))
+    info["advanced_options"]["experimental_macos"] = False
+    result = await flow.async_step_reauth_confirm(info)
+
+    assert result["reason"] == "reauth_successful"
+    assert entry.data["account_data"]["anisette"] == REMOTE_ANISETTE
+    assert entry.data["account_data"]["ids"] == {"uid": OLD_UID, "devid": OLD_DEVID}
+    assert libs.calls == 0
+
+
+def _damage(kind: str) -> dict:
+    data = stored_account(copy.deepcopy(MACOS_STATE))
+    anisette = data["anisette"]
+    if kind == "no-ids":
+        data["ids"] = {}
+    elif kind == "device-is-a-string":
+        anisette["device"] = "garbage"
+    elif kind == "no-device":
+        del anisette["device"]
+    elif kind == "incomplete-device":
+        del anisette["device"]["serial"]
+    elif kind == "adi-pb-not-base64":
+        anisette["adi_pb"] = "!!!"
+    elif kind == "unknown-version":
+        anisette["version"] = 2
+    return data
+
+
+DAMAGED_MACOS_STATES = [
+    "no-ids",
+    "device-is-a-string",
+    "no-device",
+    "incomplete-device",
+    "adi-pb-not-base64",
+    "unknown-version",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", DAMAGED_MACOS_STATES)
+async def test_damaged_macos_entry_tells_to_add_the_account_again(
+    hass, fake_binary, libs, caplog, damage
+):
+    """E-8, through the real flow, account and provider: never "Unknown error".
+
+    Re-authentication cannot repair the state of the emulated device, and must not replace it
+    with a new one on its own; the text says what to do instead.
+    """
+    entry = add_account_entry(hass, account_data=_damage(damage))
+
+    result = await reauth_flow(hass, entry).async_step_reauth_confirm(login_input())
+
+    assert result["errors"] == {"base": "macos_state_invalid"}
+    assert libs.calls == 0
+    assert "Traceback" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("v"), KeyError("k"), TypeError("t"), AttributeError("a"), MacOSStateError("s")],
+    ids=lambda error: type(error).__name__,
+)
+async def test_any_failure_to_restore_the_macos_state_is_a_state_error(
+    hass, fake_binary, monkeypatch, error
+):
+    """Whatever experimental_macos.py raises for damaged state, today or once it says so."""
+    monkeypatch.setattr(config_flow.MacOSAppleAccount, "from_json", MagicMock(side_effect=error))
+    entry = add_account_entry(hass, account_data=stored_account(copy.deepcopy(MACOS_STATE)))
+
+    result = await reauth_flow(hass, entry).async_step_reauth_confirm(login_input())
+
+    assert result["errors"] == {"base": "macos_state_invalid"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    importlib.util.find_spec("macos_adi_emulator") is not None,
+    reason="the emulator is installed here; the test needs it missing",
+)
+async def test_missing_emulator_is_not_reported_as_a_failure_at_apple(
+    hass, fake_binary, monkeypatch
+):
+    """With --skip-pip, or an install that did not land: the real provider, no emulator."""
+    monkeypatch.setattr(vendored_macos, "Adid", None)
+
+    result = await make_flow(hass).async_step_acc_login(macos_input())
+
+    assert result["errors"] == {"base": "macos_emulator_failed"}
+    assert "ModuleNotFoundError" in (result.get("description_placeholders") or {})["apple_message"]
+
+
+def test_texts_that_quote_the_macos_backend_are_tamed():
+    """L4 of the review: a refused provisioning quotes Apple's status as it came."""
+    flow = make_flow(MagicMock())
+    error = MacOSBackendError("Experimental macOS Anisette failed: status \x1b[31m\n" + "x" * 400)
+
+    assert flow._error(error, "login") == "macos_anisette_failed"
+
+    assert flow._rejection is not None
+    assert flow._rejection.isprintable()
+    assert len(flow._rejection) <= 303
+
+
+def _placeholders(text: str) -> set[str]:
+    return set(re.findall(r"\{([a-z_]+)\}", text))
+
+
+@pytest.mark.asyncio
+async def test_every_placeholder_of_the_login_forms_is_supplied(hass):
+    """A text with a placeholder the form does not supply is shown with the raw braces."""
+    strings = json.loads((_COMPONENT / "translations" / "en.json").read_text(encoding="utf-8"))
+    config = strings["config"]
+    error_names = set().union(*(_placeholders(text) for text in config["error"].values()))
+
+    entry = add_account_entry(hass, account_data=stored_account())
+    forms = {
+        "acc_login": await make_flow(hass).async_step_start_acc(),
+        "reauth_confirm": await reauth_flow(hass, entry).async_step_reauth_confirm(),
+    }
+    for step_id, form in forms.items():
+        step = config["step"][step_id]
+        texts = [step.get("description", "")]
+        for section_strings in step.get("sections", {}).values():
+            texts.extend(section_strings.get("data_description", {}).values())
+        names = error_names.union(*(_placeholders(text) for text in texts))
+        assert names <= set(form["description_placeholders"]), step_id
+
+
+@pytest.mark.asyncio
+async def test_macos_texts_name_the_real_binary_path_and_link_the_guide(hass):
+    """E-17: no hard-coded /config, and a link instead of a path in the repository."""
+    strings = json.loads((_COMPONENT / "translations" / "en.json").read_text(encoding="utf-8"))
+    config = strings["config"]
+    texts = [
+        config["error"]["macos_binary_invalid"],
+        *(
+            config["step"][step]["sections"]["advanced_options"]["data_description"][
+                "experimental_macos"
+            ]
+            for step in ("acc_login", "reauth_confirm")
+        ),
+    ]
+    for text in texts:
+        assert "/config" not in text
+        assert "docs/" not in text
+        assert "{macos_binary_path}" in text
+        assert "{macos_docs_url}" in text
+
+    form = await make_flow(hass).async_step_start_acc()
+    placeholders = form.get("description_placeholders") or {}
+    assert placeholders["macos_binary_path"] == str(mac.binary_path(hass))
+    url = placeholders["macos_docs_url"]
+    assert url.startswith("https://github.com/dotC0Re/hass-FindMy/blob/main/")
+    # The link points at a file that exists in the repository.
+    repository = _COMPONENT.parent.parent
+    assert (
+        repository / url.removeprefix("https://github.com/dotC0Re/hass-FindMy/blob/main/")
+    ).is_file()
+
+
+@pytest.mark.asyncio
+async def test_slow_macos_preparation_does_not_hold_the_form(hass, macos_backend, monkeypatch):
+    """E-5: Home Assistant's installer may run for minutes and cannot be cancelled."""
+    monkeypatch.setattr(config_flow, "_MACOS_PREPARE_TIMEOUT", 0.05)
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def slow(_hass):
+        try:
+            await release.wait()
+            return mac.binary_path(hass)
+        finally:
+            finished.set()
+
+    macos_backend["ensure"].side_effect = slow
+    flow = make_flow(hass)
+
+    result = await flow.async_step_acc_login(macos_input())
+    assert result["errors"] == {"base": "macos_requirements_unavailable"}
+    assert macos_backend["accounts"] == []
+    # Submitted again while it still runs: the same run, not a second installation.
+    result = await flow.async_step_acc_login(macos_input())
+    assert result["errors"] == {"base": "macos_requirements_unavailable"}
+    assert macos_backend["ensure"].await_count == 1
+    assert not finished.is_set(), "the preparation must go on when the form stops waiting"
+
+    release.set()
+    await finished.wait()
+    result = await flow.async_step_acc_login(macos_input())
+
+    assert result["type"] == "create_entry"
+    assert len(macos_backend["accounts"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_abandoned_macos_preparation_leaves_no_unretrieved_error(
+    hass, macos_backend, monkeypatch, caplog
+):
+    """A flow that stopped waiting, or ended, must not leave asyncio an exception to report."""
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(config_flow, "_MACOS_PREPARE_TIMEOUT", 0.01)
+    release = asyncio.Event()
+
+    async def failing(_hass):
+        await release.wait()
+        msg = "Could not install the optional macOS ADI emulator"
+        raise MacOSRequirementsError(msg)
+
+    macos_backend["ensure"].side_effect = failing
+    flow = make_flow(hass)
+    result = await flow.async_step_acc_login(macos_input())
+    assert result["errors"] == {"base": "macos_requirements_unavailable"}
+    task = flow._macos_preparation
+    assert task is not None
+    flow.async_remove()
+    del flow
+
+    release.set()
+    with contextlib.suppress(MacOSRequirementsError):
+        await asyncio.wait({task})
+    del task
+    gc.collect()
+    await asyncio.sleep(0)
+
+    assert "never retrieved" not in caplog.text
+    assert "preparation of the experimental macOS backend failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_initial_setup_without_the_field_does_not_keep_an_earlier_choice(
+    hass, accounts, macos_backend, libs
+):
+    """E-17: only the ticked option selects the experimental backend."""
+    flow = make_flow(hass)
+    macos_backend["ensure"].side_effect = MacOSBinaryError("binary")
+    result = await flow.async_step_acc_login(macos_input())
+    assert result["errors"] == {"base": "macos_binary_invalid"}
+
+    result = await flow.async_step_acc_login(login_input())
+
+    assert result["type"] == "create_entry"
+    assert macos_backend["ensure"].await_count == 1
+    assert libs.calls == 1
+    assert macos_backend["accounts"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("anisette", [LOCAL_ANISETTE, REMOTE_ANISETTE], ids=["local", "remote"])
+async def test_switch_to_macos_at_reauth_logs_the_reason_for_a_new_device(
+    hass, macos_backend, caplog, anisette
+):
+    """E-17: the entry has an identity; it is left behind because the backend changes."""
+    caplog.set_level(logging.INFO, logger="custom_components.findmy")
+    entry = add_account_entry(hass, account_data=stored_account(anisette))
+
+    result = await reauth_flow(hass, entry).async_step_reauth_confirm(macos_input())
+
+    assert result["reason"] == "reauth_successful"
+    assert "Switching the account to the experimental macOS backend" in caplog.text
+    assert "holds no device identity" not in caplog.text

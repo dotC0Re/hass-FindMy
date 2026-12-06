@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
+import sys
 from collections.abc import Generator
 from pathlib import Path
 
@@ -209,6 +211,39 @@ def test_every_logger_of_the_integration_and_the_library_is_protected() -> None:
     }
     for name in names:
         assert redaction._FILTER in logging.getLogger(name).filters, name
+
+
+# Run in a fresh interpreter: other tests import the vendored code, so in this process its
+# absence from sys.modules would prove nothing.
+_VENDORED_LOGGERS_SCRIPT = """
+import json, logging, sys
+import custom_components.findmy as integration
+from custom_components.findmy import redaction
+vendored = integration.__name__ + "._vendor.anisette_macos"
+names = [vendored, vendored + "._adi", vendored + "._device", vendored + "._session",
+         vendored + ".macos"]
+print(json.dumps({
+    "imported": sorted(name for name in sys.modules if name.startswith(vendored)),
+    "filtered": {name: redaction._FILTER in logging.getLogger(name).filters for name in names},
+}))
+"""
+
+
+def test_vendored_modules_are_protected_without_being_imported() -> None:
+    """E-16: filters are not inherited, and the vendored code must load only when it is used."""
+    root = Path(integration.__file__).parent.parent.parent
+    completed = subprocess.run(  # noqa: S603  # the test's own interpreter and script
+        [sys.executable, "-c", _VENDORED_LOGGERS_SCRIPT],
+        capture_output=True,
+        check=True,
+        cwd=root,
+        text=True,
+        timeout=120,
+    )
+    result = json.loads(completed.stdout.strip().splitlines()[-1])
+
+    assert result["imported"] == []
+    assert all(result["filtered"].values()), result["filtered"]
 
 
 def test_protecting_again_adds_nothing() -> None:

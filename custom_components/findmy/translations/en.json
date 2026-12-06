@@ -20,7 +20,7 @@
               "experimental_macos": "Use experimental macOS Anisette backend"
             },
             "data_description": {
-              "experimental_macos": "Requires the supported CoreADI.x86_64 at /config/.storage/findmy/CoreADI.x86_64. Leave Remote Anisette URL empty. Switching backend creates a new emulated device. See the experimental macOS setup documentation."
+              "experimental_macos": "Requires the supported CoreADI.x86_64 at {macos_binary_path}. Leave Remote Anisette URL empty. Switching backend creates a new emulated device. Setup guide: {macos_docs_url}"
             }
           }
         }
@@ -85,7 +85,7 @@
             },
             "data_description": {
               "anisette_url": "Filled in with the server this account uses. Clear the field to switch to the integrated Anisette provider.",
-              "experimental_macos": "Requires the supported CoreADI.x86_64 at /config/.storage/findmy/CoreADI.x86_64. Leave Remote Anisette URL empty. Switching backend creates a new emulated device. See the experimental macOS setup documentation."
+              "experimental_macos": "Requires the supported CoreADI.x86_64 at {macos_binary_path}. Leave Remote Anisette URL empty. Switching backend creates a new emulated device. Setup guide: {macos_docs_url}"
             }
           }
         }
@@ -107,8 +107,11 @@
       "anisette_libs_unavailable": "The libraries of the integrated Anisette provider could not be downloaded. Please check your network and try again, or use a remote Anisette server",
       "anisette_libs_changed": "The stored Anisette library bundle does not match the checksum recorded when it was downloaded, and a new download does not match it either, so nothing was replaced and the bundle is not used. To accept the newly downloaded bundle, delete the file {anisette_libs_path} and try again",
       "macos_remote_conflict": "Choose either the experimental macOS backend or a remote Anisette URL.",
-      "macos_requirements_unavailable": "The optional macOS ADI emulator could not be installed. Check GitHub/PyPI access and the Home Assistant dependency installation log, then try again. No sign-in was attempted.",
-      "macos_binary_invalid": "The macOS ADI binary is missing, unreadable, or unsupported. Supply the supported CoreADI.x86_64 in .storage/findmy under your Home Assistant configuration directory. See docs/EXPERIMENTAL_MACOS.md; the warning log has details. No sign-in was attempted."
+      "macos_requirements_unavailable": "The macOS ADI emulator is not installed yet. Either Home Assistant is still installing it, which goes on in the background and can take several minutes the first time, or the installation failed. Submit the form again in a few minutes. If this keeps coming back, check that Home Assistant can reach GitHub and PyPI and look at its log for the failed installation. Nothing was sent to Apple.",
+      "macos_binary_invalid": "The macOS ADI binary is missing, unreadable or not the supported one. Place the supported CoreADI.x86_64 at {macos_binary_path}, see {macos_docs_url}. The warning log has the details. Nothing was sent to Apple.",
+      "macos_emulator_failed": "The macOS ADI emulator is missing or could not be started ({apple_message}). Nothing was sent to Apple. Trying again does not help until the emulator is installed and loads; Home Assistant installs it, which it does not do when it runs with --skip-pip. See {macos_docs_url}.",
+      "macos_state_invalid": "The saved state of this account's emulated Mac cannot be used ({apple_message}). Nothing was sent to Apple. Remove this entry and add the account again; that registers a new emulated device with Apple.",
+      "macos_anisette_failed": "The experimental macOS backend could not prepare the sign-in with Apple ({apple_message}). Preparing it registers an emulated Mac with Apple, and that did not work. Do not keep trying: every attempt can register another device. The log has the same text as a warning."
     },
     "abort": {
       "unknown_error": "An unexpected error occurred. Please try again later.",
