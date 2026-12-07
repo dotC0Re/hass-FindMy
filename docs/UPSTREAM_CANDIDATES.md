@@ -5,7 +5,7 @@ fork could adopt after a review. This is an inventory only: nothing listed here 
 implemented, tested against Apple or reviewed line by line. A weekly check adds new findings;
 what we already fixed is in [STATUS.md](STATUS.md).
 
-Last checked: 2026-12-05. Upstream state then: `findmy` 0.10.2 and `anisette` 1.2.4 are the latest
+Last checked: 2026-12-07. Upstream state then: `findmy` 0.10.2 and `anisette` 1.2.4 are the latest
 releases, upstream `main` of hass-FindMy is at `b2e6785` (2026-10-03), the merge base of this fork.
 
 ## Sign-in (see STATUS.md, "Open")
@@ -25,6 +25,8 @@ distribute the Apple binary himself (malmeloo/FindMy.py#278).
 | A6 | Pass the identity headers of a remote Mac-based Anisette server through to Apple (LU, device id, serial, RINFO, client info) and sync uid/devid from them | `malagoli/FindMy.py@ad81683` (0.10.2.post3), integration side `Uckermark/hass-FindMy@21bacd7` | Would make the remote-URL path work without a local Apple binary; unconfirmed by others, and the server sees the identity. Needs subclassing private library parts or a git dependency. |
 | A7 | Recognise Apple refusals (5xx, 429, Retry-After) and make the HTTP timeout (5 s) configurable | wanderdev0 `3c2b492`, `bcb0787`, `23a9b8d` | Idea only. |
 | A8 | Import a signed-in FindMy.py `account.json` in the config flow | `GlintsCraft/hass-FindMy@7d8e0de` (branch `import-account-json`) | Lets a user sign in where it works and bring the session over, without registering another device. The file contains the password (strip it, S1) and must go through `redaction.py`. Whether a session made with a macOS identity keeps fetching with the released library is unverified. About 60 lines plus tests. |
+| A9 | Windows ADI instead of the macOS one: `CoreADI64.dll` from iCloud for Windows under Wine, with a Windows client info | report by dragosol on Dadoum/anisette-v3-server#62 and #61 | Idea only, an alternative to A1: no Python code, needs an Apple binary and Wine. Only Grand Slam is reported to pass; no fetch with it is known to us. |
+| A10 | A remote Anisette server that runs the macOS CoreADI natively (x86_64, without Unicorn) | `koftrciali/anisette-native` (2026-12-05) | Watch, do not adopt: GPL-2.0, the Docker image carries the Apple binary, largely AI-generated and unreviewed by its own README (only that was read). Would need A6 on our side. |
 
 PR dotC0Re/hass-FindMy#2 (+25k lines) bundles A1, A3, A4 with an iCloud Keychain import of about
 20k vendored lines from wanderdev0/FindMy.py, which includes escrow and keychain enrolment that
@@ -50,6 +52,8 @@ macOS parts of `9e94e1a` and `6e49072`) was taken over without the import; see S
 | N3 | Switches to pause Apple fetches per account or per device; the coordinator keeps the last data | `GlintsCraft/hass-FindMy@dffe564` (branch `fetch-switches`) | Fits tags that only need local Bluetooth, saves fetch budget, pauses a broken account. New platform: touches the entity contract test, `budget.py` and the schedule. Medium. |
 | N4 | Defer the first fetch and the first key-candidate build until Home Assistant has started (`async_at_started`) | malmeloo/hass-FindMy#80 (`amiel-35@016f80a`), also in #81 | We start both during bootstrap (`coordinator.py:200`). Deferring only the fetch would keep local presence fast after a restart. Small. |
 | N5 | AirTag 2nd generation: match the key bits in the last payload byte instead of masking them; battery from the DULT status byte | malmeloo/FindMy.py#287 (`petrows@7626141`) | DULT and near-owner are already handled in `local_bluetooth.py`. The first cuts false prefix matches by four; the second is uncertain by the author's own account. Ideas only. |
+| N6 | Ring a tag over Bluetooth (button and service) | `myTselectionPublic/hass-FindMy@09b5d6e` (`ring.py`, `button.py`, tests), built on the unfinished malmeloo/FindMy.py#211 (branch `feat/accessory-communication`) | Experimental; depends on unreleased library work. Only the diff of `ring.py` was read, of the rest the file list. |
+| N7 | Offer all reports of a fetch, for example as an attribute, not only the latest | malmeloo/hass-FindMy#83; the maintainer may add it | We keep only the latest report per device (`coordinator.py`). An idea, no code. Position history in attributes ends up in the recorder, which needs a decision first (compare S6). |
 
 ## Already covered here
 
@@ -59,6 +63,7 @@ macOS parts of `9e94e1a` and `6e49072`) was taken over without the import; see S
 - `OverflowError` from malformed payloads (declan-ruediger `e7d29e1`, `local_bluetooth.py`).
 - Apple's answer in the sign-in error, missing `searchPartyToken` as an auth error (malagoli; STATUS "Done", R22).
 - Not storing the password (DoonNadie; S1).
+- Reserved bits in a nearby advertisement (malmeloo/FindMy.py#290): we drop such a payload (`local_bluetooth.py:150`); once released, the library decodes it instead.
 
 ## Not adopted
 
