@@ -13,11 +13,19 @@ been fixed so far, and what is still open, is listed in [docs/STATUS.md](docs/ST
 ## Setting up
 
 1. Add `https://github.com/dotC0Re/hass-FindMy` to HACS as a custom repository (category: Integration) and
-   install the `FindMy` integration.
-2. Enable the integration. You must add at least two 'devices': one Apple Account and one tracker device.
-   1. When adding an account, you will need to specify an anisette server. You can use a public one, but it
-      might start throwing errors after a while, so private servers are preferred. Google is your friend.
-3. Enjoy!
+   install the `FindMy` integration, then restart Home Assistant.
+2. Add the integration under Settings, Devices & services and add your tracker devices. A device needs
+   the keys of the accessory: a `.plist` or `.json` key file, which is usually exported from a Mac that
+   the accessory is paired with (for example with OpenTagViewer, export-findmy or the tools of
+   [FindMy.py](https://github.com/malmeloo/FindMy.py)). Tags that you flashed yourself (OpenHaystack,
+   macless-haystack) have their keys at hand; pick the matching device type when you add them.
+3. An Apple account is optional. Without one, rolling-key accessories such as AirTags are still
+   recognised by Home Assistant Bluetooth (local presence, signal strength and battery, see below); only
+   the locations reported by the Find My network need an account. Signing in with an Apple account does
+   not work with the released library at the moment; see "If Apple rejects the sign-in".
+   1. When adding an account, you will need to specify an anisette server, or leave the field empty to
+      use the integrated provider. A public server might start throwing errors after a while, so private
+      servers are preferred.
 
 ## Switching from the original integration
 
@@ -132,6 +140,18 @@ ESPHome Bluetooth proxies. Local detections update independently of the 15-minut
 
 The tracker has no `battery_level` attribute (Home Assistant deprecated it for trackers); use the
 battery sensors of the device instead.
+
+Each rolling-key device has options (the cogwheel of its entry, "Configure"):
+
+- **Away timeout**: the accessory is reported away when Home Assistant Bluetooth has not heard it for
+  this long (default 10 minutes).
+- **Bluetooth adapters and proxies**: count only advertisements heard by the chosen scanners, for
+  example the proxies inside your home, so that a proxy at the far end of the garden or in a
+  neighbouring flat does not report the tag as present. Leave the list empty to count them all. A proxy
+  that is offline at the moment stays in the list. The presence sensor shows the chosen scanners in its
+  `sources` attribute. The option applies to the presence sensor and its signal strength; the device
+  tracker still follows every scanner, and a change takes effect for sightings that come in afterwards
+  (an earlier sighting by a scanner you removed counts until the away timeout has passed).
 
 The device tracker exposes the confirmed current address in `mac_address` and adds these attributes:
 
