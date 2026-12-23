@@ -666,3 +666,40 @@ async def test_job_start_is_only_reported_inside_the_block(worker: FindMyWorker)
     await asyncio.sleep(0.01)
 
     assert reported == []
+
+
+async def test_job_cancelled_while_the_one_before_blocks_the_loop_never_starts(
+    worker: FindMyWorker,
+) -> None:
+    """The task of the job is ready to run already, and the cancellation is queued behind it."""
+    gates = [threading.Event(), threading.Event()]
+    blocked = [threading.Event(), threading.Event()]
+    started: list[str] = []
+
+    def block(number: int) -> None:
+        blocked[number].set()
+        _ = gates[number].wait(5)
+
+    async def job() -> None:
+        started.append("job")
+
+    # While the first one blocks, the other two are submitted; the worker then makes the tasks
+    # of both in one go, before the second one blocks.
+    blockers = [asyncio.create_task(worker.run_sync(block, 0))]
+    await _wait_for(blocked[0])
+    blockers.append(asyncio.create_task(worker.run_sync(block, 1)))
+    with notify_job_start(lambda: started.append("reported")):
+        waiting = asyncio.create_task(worker.run(job))
+    await asyncio.sleep(0)
+    gates[0].set()
+    await _wait_for(blocked[1])
+
+    _ = waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    gates[1].set()
+    _ = await asyncio.gather(*blockers)
+
+    # Runs after everything that was queued before it.
+    await worker.run_sync(lambda: None)
+    assert started == []

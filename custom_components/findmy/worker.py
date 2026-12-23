@@ -358,6 +358,9 @@ class FindMyWorker:
         started: Callable[[], None] | None = None,
     ) -> T:
         async with self._job_lock:
+            # A job before this one may have blocked the loop. A cancellation that arrived
+            # meanwhile is then queued behind this step; let it through before the job starts.
+            await asyncio.sleep(0)
             # Before the job can produce a result, so that a caller who sees the result also
             # sees that the job started.
             if started is not None:
