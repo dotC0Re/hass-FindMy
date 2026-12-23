@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -18,6 +18,8 @@ from findmy import (
 from .key_cache import CachedFindMyAccessory
 
 if TYPE_CHECKING:
+    from homeassistant.components.bluetooth import BluetoothScannerDevice
+
     from findmy import FindMyAccessory
 
 APPLE_COMPANY_ID = 0x004C
@@ -218,3 +220,24 @@ def match_dult_advertisement(
         )
 
     return None
+
+
+def newest_from_sources(
+    devices: Iterable[BluetoothScannerDevice],
+    sources: Collection[str],
+) -> tuple[float, int, str] | None:
+    """The newest sighting among the scanners in ``sources``.
+
+    Returns the Bluetooth monotonic time, the signal strength and the source of the scanner that
+    heard the address last, or None if none of the chosen scanners has it. Home Assistant keeps
+    one history per scanner, so a scanner that is not chosen cannot hold a chosen one back.
+    """
+    newest: tuple[float, int, str] | None = None
+    for device in devices:
+        source = device.scanner.source
+        if source not in sources:
+            continue
+        heard = device.scanner.discovered_device_timestamps.get(device.ble_device.address)
+        if heard is not None and (newest is None or heard > newest[0]):
+            newest = (heard, device.advertisement.rssi, source)
+    return newest

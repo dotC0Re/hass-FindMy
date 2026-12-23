@@ -132,9 +132,10 @@
     "step": {
       "init": {
         "title": "Local presence",
-        "description": "The accessory is reported away when Home Assistant Bluetooth has not heard it for this long.",
+        "description": "The accessory is reported away when Home Assistant Bluetooth has not heard it for this long. Optionally only count advertisements heard by chosen adapters or Bluetooth proxies, for example the ones inside your home. Leave the list empty to count them all.",
         "data": {
-          "away_timeout": "Away timeout"
+          "away_timeout": "Away timeout",
+          "sources": "Bluetooth adapters and proxies"
         }
       }
     }

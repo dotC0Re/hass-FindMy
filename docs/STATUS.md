@@ -62,6 +62,7 @@ Last updated: 2026-12-06, after the second round of fixes for the review of the 
 | review A-7 | After a reload of a device entry the tracker starts from the local sighting stored in this run, with its attributes, address and alignment, and the battery entities show the stored local status at once. |
 | S5 (documentation) | The README says that local presence is not a security feature and why. |
 | review G14 | The workflows pin every action by commit, with the version in a comment; the pins are raised by hand. The two validators (hassfest, HACS) still start the current image of their project, on purpose, and their jobs can only read the repository. |
+| — | Local presence can be limited to chosen Bluetooth adapters and proxies (option "Bluetooth adapters and proxies" of a rolling-key device, `sources` attribute of the presence sensor): a sighting by any other scanner still gives the address, state and battery but does not make the accessory present. Based on the idea of `martinhoess/hass-FindMy@cef8364`, written for this code base with tests. The README's "Setting up" no longer says that an account is required. Not verified on the real installation. |
 | review G15 | The manifest carries a version of the fork's own (year.month.patch, currently `2026.12.5`), so that it can be told apart from the original integration (`v0.0.1`). |
 | — | Test suite (1,227 tests), CI for tests, hassfest and HACS validation, and a check that keeps version pins consistent. |
 

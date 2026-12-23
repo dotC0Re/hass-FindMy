@@ -80,6 +80,7 @@ _PRESENCE = {
     "battery",
     "max_gap",
     "away_timeout",
+    "sources",
 }
 _COORDINATE = {"friendly_name", "unit_of_measurement"}
 _MEASUREMENT = {"friendly_name", "device_class", "unit_of_measurement", "state_class"}

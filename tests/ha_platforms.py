@@ -227,12 +227,18 @@ class FakeBluetooth:
     clock: VirtualClock
     registrations: list[_Registration] = field(default_factory=list)
     history: dict[str, BluetoothServiceInfoBleak] = field(default_factory=dict)
+    # What each scanner heard last: (address, source) -> (time, rssi). Home Assistant keeps one
+    # history per scanner next to the combined one above.
+    sightings: dict[tuple[str, str], tuple[float, int]] = field(default_factory=dict)
+    scanner_names: dict[str, str] = field(default_factory=dict)
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         bluetooth = importlib.import_module(_BLUETOOTH)
         monkeypatch.setattr(bluetooth, "async_register_callback", self._register)
         monkeypatch.setattr(bluetooth, "async_discovered_service_info", self._discovered)
         monkeypatch.setattr(bluetooth, "async_last_service_info", self._last)
+        monkeypatch.setattr(bluetooth, "async_scanner_devices_by_address", self._scanner_devices)
+        monkeypatch.setattr(bluetooth, "async_current_scanners", self._scanners)
         monkeypatch.setattr(bluetooth, "MONOTONIC_TIME", self.clock.monotonic)
 
     @staticmethod
@@ -279,6 +285,30 @@ class FakeBluetooth:
             return None
         return info
 
+    def _scanners(self, _hass: HomeAssistant) -> list[Any]:
+        return [
+            SimpleNamespace(source=source, name=name) for source, name in self.scanner_names.items()
+        ]
+
+    def _scanner_devices(
+        self, _hass: HomeAssistant, address: str, connectable: bool = True
+    ) -> list[Any]:
+        """One entry per scanner that has heard the address, as Home Assistant returns them."""
+        address = address.upper()
+        return [
+            SimpleNamespace(
+                scanner=SimpleNamespace(
+                    source=source,
+                    name=self.scanner_names.get(source, source),
+                    discovered_device_timestamps={address: heard},
+                ),
+                ble_device=SimpleNamespace(address=address),
+                advertisement=SimpleNamespace(rssi=rssi),
+            )
+            for (known, source), (heard, rssi) in self.sightings.items()
+            if known == address and not (connectable and not self.history[address].connectable)
+        ]
+
     def advertise(
         self,
         address: str,
@@ -303,6 +333,8 @@ class FakeBluetooth:
             source=source,
         )
         self.history[info.address] = info
+        self.sightings[(info.address, source)] = (info.time, rssi)
+        self.scanner_names.setdefault(source, f"Scanner {source}")
         if notify:
             change = importlib.import_module(_BLUETOOTH).BluetoothChange.ADVERTISEMENT
             for registration in list(self.registrations):

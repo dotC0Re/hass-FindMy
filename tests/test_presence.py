@@ -6,6 +6,7 @@ updates for every advertisement while it runs the callbacks only when the payloa
 FakeBluetooth models both: ``notify=False`` is the same payload heard again.
 """
 
+# pyright: reportTypedDictNotRequiredAccess=false, reportOptionalMemberAccess=false
 from __future__ import annotations
 
 from datetime import timedelta
@@ -18,7 +19,7 @@ from homeassistant.core import State
 from homeassistant.helpers import restore_state
 from homeassistant.util import dt as dt_util
 
-from custom_components.findmy.const import CONF_AWAY_TIMEOUT
+from custom_components.findmy.const import CONF_AWAY_TIMEOUT, CONF_SOURCES
 
 from .conftest import make_account_state, make_config_entry
 from .ha_platforms import (
@@ -261,3 +262,150 @@ async def _restore(hass: HomeAssistant, state: State) -> None:
     stored = restore_state.StoredState(state, None, dt_util.utcnow())
     await data.store.async_save([stored.as_dict()])
     await data.async_load()
+
+
+HOME = "11:11:11:11:11:11"
+AWAY = "22:22:22:22:22:22"
+
+
+def _hear_from(
+    bluetooth: FakeBluetooth, key: KeyPair, source: str, *, rssi: int = -60, notify: bool
+) -> None:
+    bluetooth.advertise(
+        key.mac_address,
+        manufacturer_data=separated_advertisement(key, STATUS),
+        rssi=rssi,
+        source=source,
+        notify=notify,
+    )
+
+
+async def _setup_with_sources(
+    hass: HomeAssistant, accessory: FindMyAccessory, sources: list[str]
+) -> str:
+    entry = make_config_entry(hass, {"type": "device_rolling_derived", "data": accessory.to_json()})
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_AWAY_TIMEOUT: 10, CONF_SOURCES: sources}
+    )
+    await async_setup_findmy(hass)
+    return entry.entry_id
+
+
+async def test_only_chosen_scanners_count_for_presence(
+    platform_hass: HomeAssistant,
+    fake_bluetooth: FakeBluetooth,
+    virtual_clock: VirtualClock,
+    accessory: FindMyAccessory,
+    key: KeyPair,
+) -> None:
+    hass = platform_hass
+    await _setup_with_sources(hass, accessory, [HOME])
+
+    # Matched, but only by a proxy outside the home: the address and the state are known, the
+    # accessory does not count as here.
+    _hear_from(fake_bluetooth, key, AWAY, rssi=-40, notify=True)
+    await hass.async_block_till_done()
+    presence = get_state(hass, PRESENCE)
+    assert presence.state == STATE_OFF
+    assert presence.attributes["sources"] == [HOME]
+    assert presence.attributes["mac_address"] == key.mac_address.upper()
+
+    # The chosen proxy hears the same address; the refresh finds it among the scanners although
+    # the outside one has heard it more recently.
+    _hear_from(fake_bluetooth, key, HOME, rssi=-71, notify=False)
+    _hear_from(fake_bluetooth, key, AWAY, rssi=-40, notify=False)
+    await _pass(hass, virtual_clock, STEP)
+    presence = get_state(hass, PRESENCE)
+    assert presence.state == STATE_ON
+    assert presence.attributes["source"] == HOME
+    assert get_state(hass, SIGNAL).state == "-71"
+
+    # Only the outside proxy keeps hearing it: away after the timeout, and no signal strength.
+    for _ in range(5):
+        await _pass(hass, virtual_clock, timedelta(minutes=2))
+        _hear_from(fake_bluetooth, key, AWAY, rssi=-40, notify=False)
+    await _pass(hass, virtual_clock, STEP)
+    assert get_state(hass, PRESENCE).state == STATE_OFF
+    assert get_state(hass, SIGNAL).state == STATE_UNKNOWN
+
+
+async def test_a_chosen_scanner_heard_first_counts_at_once(
+    platform_hass: HomeAssistant,
+    fake_bluetooth: FakeBluetooth,
+    accessory: FindMyAccessory,
+    key: KeyPair,
+) -> None:
+    hass = platform_hass
+    await _setup_with_sources(hass, accessory, [HOME, AWAY])
+    _hear_from(fake_bluetooth, key, AWAY, notify=True)
+    await hass.async_block_till_done()
+    presence = get_state(hass, PRESENCE)
+    assert presence.state == STATE_ON
+    assert presence.attributes["source"] == AWAY
+
+
+async def test_the_sources_survive_a_reload_of_the_entry(
+    platform_hass: HomeAssistant,
+    fake_bluetooth: FakeBluetooth,
+    virtual_clock: VirtualClock,
+    accessory: FindMyAccessory,
+    key: KeyPair,
+) -> None:
+    """What the tracker stored for the entry is taken over again, and gated again."""
+    hass = platform_hass
+    entry_id = await _setup_with_sources(hass, accessory, [HOME])
+    _hear_from(fake_bluetooth, key, AWAY, notify=True)
+    await hass.async_block_till_done()
+    assert get_state(hass, PRESENCE).state == STATE_OFF
+
+    assert await hass.config_entries.async_reload(entry_id)
+    await hass.async_block_till_done()
+    assert get_state(hass, PRESENCE).state == STATE_OFF
+
+    _hear_from(fake_bluetooth, key, HOME, notify=False)
+    await _pass(hass, virtual_clock, STEP)
+    assert get_state(hass, PRESENCE).state == STATE_ON
+
+
+async def test_the_options_form_lists_scanners_and_keeps_chosen_ones(
+    platform_hass: HomeAssistant,
+    fake_bluetooth: FakeBluetooth,
+    accessory: FindMyAccessory,
+    key: KeyPair,
+) -> None:
+    hass = platform_hass
+    entry_id = await _setup_with_sources(hass, accessory, ["33:33:33:33:33:33"])
+    fake_bluetooth.scanner_names[HOME] = "Hallway proxy"
+
+    result = await hass.config_entries.options.async_init(entry_id)
+    assert result["type"] == "form"
+    schema = result["data_schema"].schema
+    selector = next(v for k, v in schema.items() if k == CONF_SOURCES)
+    offered = {option["value"]: option["label"] for option in selector.config["options"]}
+    assert offered == {
+        HOME: f"Hallway proxy ({HOME})",
+        "33:33:33:33:33:33": "33:33:33:33:33:33 (not connected)",
+    }
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_AWAY_TIMEOUT: 7, CONF_SOURCES: [HOME]}
+    )
+    assert result["type"] == "create_entry"
+    entry = hass.config_entries.async_get_entry(entry_id)
+    assert entry is not None
+    assert dict(entry.options) == {CONF_AWAY_TIMEOUT: 7, CONF_SOURCES: [HOME]}
+
+
+async def test_no_sources_means_every_scanner(
+    platform_hass: HomeAssistant,
+    fake_bluetooth: FakeBluetooth,
+    accessory: FindMyAccessory,
+    key: KeyPair,
+) -> None:
+    hass = platform_hass
+    await _setup(hass, accessory)
+    _hear_from(fake_bluetooth, key, AWAY, notify=True)
+    await hass.async_block_till_done()
+    presence = get_state(hass, PRESENCE)
+    assert presence.state == STATE_ON
+    assert presence.attributes["sources"] == []

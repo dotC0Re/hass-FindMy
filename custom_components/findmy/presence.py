@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, cast, override
 
 from homeassistant.components import bluetooth
 from homeassistant.components.binary_sensor import (
@@ -29,10 +29,12 @@ from homeassistant.util import dt as dt_util
 from ._entity import build_device_info, device_unique_id
 from .const import (
     CONF_AWAY_TIMEOUT,
+    CONF_SOURCES,
     DEFAULT_AWAY_TIMEOUT_MINUTES,
     signal_local_observation,
     signal_local_rssi,
 )
+from .local_bluetooth import newest_from_sources
 from .storage import RuntimeStorage
 
 if TYPE_CHECKING:
@@ -124,6 +126,22 @@ class FindMyPresenceBinarySensor(BinarySensorEntity, RestoreEntity):  # pyright:
                 minutes = int(configured)
         return timedelta(minutes=minutes)
 
+    @property
+    def _sources(self) -> frozenset[str]:
+        """The Bluetooth scanners whose advertisements count; empty means all of them."""
+        entry = self.hass.config_entries.async_get_entry(self._entry_id)
+        configured: object = entry.options.get(CONF_SOURCES) if entry is not None else None
+        if isinstance(configured, list | tuple):
+            return frozenset(
+                source for source in cast("list[object]", configured) if isinstance(source, str)
+            )
+        return frozenset()
+
+    def _counts(self, source: str | None) -> bool:
+        """Whether an advertisement heard by this scanner counts for presence."""
+        sources = self._sources
+        return not sources or source in sources
+
     @override
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -180,7 +198,10 @@ class FindMyPresenceBinarySensor(BinarySensorEntity, RestoreEntity):  # pyright:
         if observation.battery_level is not None:
             # DULT advertisements carry no battery level; keep the last Offline Finding one.
             self._battery = observation.battery_level
-        self._mark_seen(observation.detected_at, observation.rssi, source)
+        # The address, the state and the battery are known whoever heard them; only a sighting
+        # by a chosen scanner shows that the accessory is here.
+        if self._counts(source):
+            self._mark_seen(observation.detected_at, observation.rssi, source)
         return True
 
     @callback
@@ -191,6 +212,22 @@ class FindMyPresenceBinarySensor(BinarySensorEntity, RestoreEntity):  # pyright:
     def _read_history(self) -> None:
         """Take over when the current address was last heard, from the Bluetooth history."""
         if self._mac_address is None:
+            return
+        sources = self._sources
+        if sources:
+            # The history of the best scanner may be one that is not chosen; ask each scanner.
+            newest = newest_from_sources(
+                bluetooth.async_scanner_devices_by_address(
+                    self.hass,
+                    self._mac_address,
+                    connectable=False,
+                ),
+                sources,
+            )
+            if newest is not None:
+                heard, rssi, source = newest
+                age = max(0.0, bluetooth.MONOTONIC_TIME() - heard)
+                self._mark_seen(datetime.now(tz=UTC) - timedelta(seconds=age), rssi, source)
             return
         service_info = bluetooth.async_last_service_info(
             self.hass,
@@ -254,6 +291,7 @@ class FindMyPresenceBinarySensor(BinarySensorEntity, RestoreEntity):  # pyright:
             "battery": self._battery,
             "max_gap": round(self._max_gap),
             "away_timeout": int(self._away_timeout.total_seconds() // 60),
+            "sources": sorted(self._sources),
         }
 
 

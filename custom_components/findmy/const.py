@@ -7,6 +7,9 @@ CONFIG_FLOW_VERSION_MAJOR = 2
 CONFIG_FLOW_VERSION_MINOR = 1
 
 CONF_AWAY_TIMEOUT = "away_timeout"
+# Bluetooth scanners (adapters and proxies) whose advertisements count for local presence; an
+# empty list means all of them.
+CONF_SOURCES = "sources"
 DEFAULT_AWAY_TIMEOUT_MINUTES = 10
 
 

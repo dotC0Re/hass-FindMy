@@ -40,6 +40,7 @@ from urllib.parse import urlsplit
 import aiohttp
 import voluptuous as vol
 from homeassistant import config_entries
+from homeassistant.components import bluetooth
 from homeassistant.components.file_upload import process_uploaded_file
 from homeassistant.core import HassJob, callback
 from homeassistant.data_entry_flow import section
@@ -52,6 +53,7 @@ from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,  # pyright: ignore[reportUnknownVariableType]
     SelectSelectorConfig,
+    SelectSelectorMode,
 )
 
 from findmy import (
@@ -83,6 +85,7 @@ from .anisette_libs import (
 )
 from .const import (
     CONF_AWAY_TIMEOUT,
+    CONF_SOURCES,
     CONFIG_FLOW_VERSION_MAJOR,
     CONFIG_FLOW_VERSION_MINOR,
     DEFAULT_AWAY_TIMEOUT_MINUTES,
@@ -1679,19 +1682,47 @@ def _get_pre_generated_key_device_from_file(
         return None
 
 
-DATA_SCHEMA_ROLLING_OPTIONS = vol.Schema(
-    {
-        vol.Required(CONF_AWAY_TIMEOUT, default=DEFAULT_AWAY_TIMEOUT_MINUTES): NumberSelector(
-            NumberSelectorConfig(
-                min=1,
-                max=240,
-                step=1,
-                unit_of_measurement="min",
-                mode=NumberSelectorMode.BOX,
+def _scanner_options(hass: HomeAssistant, chosen: list[str]) -> list[SelectOptionDict]:
+    """The Bluetooth scanners to choose from: those connected now, and those chosen before.
+
+    A chosen proxy that is offline at the moment stays in the list, so that opening the form
+    does not drop it.
+    """
+    try:
+        scanners = bluetooth.async_current_scanners(hass)
+    except KeyError:
+        # The Bluetooth integration is not set up (yet).
+        scanners = []
+    options: dict[str, str] = {}
+    for scanner in scanners:
+        options[scanner.source] = f"{scanner.name} ({scanner.source})"
+    for source in chosen:
+        _ = options.setdefault(source, f"{source} (not connected)")
+    return [SelectOptionDict(value=value, label=label) for value, label in sorted(options.items())]
+
+
+def _rolling_options_schema(hass: HomeAssistant, chosen: list[str]) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required(CONF_AWAY_TIMEOUT, default=DEFAULT_AWAY_TIMEOUT_MINUTES): NumberSelector(
+                NumberSelectorConfig(
+                    min=1,
+                    max=240,
+                    step=1,
+                    unit_of_measurement="min",
+                    mode=NumberSelectorMode.BOX,
+                ),
             ),
-        ),
-    },
-)
+            vol.Optional(CONF_SOURCES, default=[]): SelectSelector(
+                SelectSelectorConfig(
+                    options=_scanner_options(hass, chosen),
+                    multiple=True,
+                    custom_value=False,
+                    mode=SelectSelectorMode.DROPDOWN,
+                ),
+            ),
+        },
+    )
 
 
 @final
@@ -1703,14 +1734,24 @@ class RollingDeviceOptionsFlow(config_entries.OptionsFlow):
         user_input: dict[str, Any] | None = None,
     ) -> config_entries.ConfigFlowResult:
         if user_input is not None:
+            sources = cast("list[str]", user_input.get(CONF_SOURCES) or [])
             return self.async_create_entry(
-                data={CONF_AWAY_TIMEOUT: int(cast("float", user_input[CONF_AWAY_TIMEOUT]))},
+                data={
+                    CONF_AWAY_TIMEOUT: int(cast("float", user_input[CONF_AWAY_TIMEOUT])),
+                    CONF_SOURCES: sources,
+                },
             )
 
+        stored: object = self.config_entry.options.get(CONF_SOURCES)
+        chosen = (
+            [s for s in cast("list[object]", stored) if isinstance(s, str)]
+            if isinstance(stored, list)
+            else []
+        )
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                DATA_SCHEMA_ROLLING_OPTIONS,
+                _rolling_options_schema(self.hass, chosen),
                 self.config_entry.options,
             ),
         )
