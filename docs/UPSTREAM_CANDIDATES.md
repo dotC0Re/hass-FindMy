@@ -5,8 +5,48 @@ fork could adopt after a review. This is an inventory only: nothing listed here 
 implemented, tested against Apple or reviewed line by line. A weekly check adds new findings;
 what we already fixed is in [STATUS.md](STATUS.md).
 
-Last checked: 2026-12-23. Upstream state then: `findmy` 0.10.2 and `anisette` 1.2.4 are the latest
+Last checked: 2026-12-23 (forks read in depth the same day). Upstream state then: `findmy` 0.10.2 and `anisette` 1.2.4 are the latest
 releases, upstream `main` of hass-FindMy is at `b2e6785` (2026-10-03), the merge base of this fork.
+
+## Recommendation (2026-12-23)
+
+Result of reading the diffs of every fork that is ahead of upstream, checked against our code. It
+orders the candidates below by what we should take; nothing is implemented. Effort: S under a day,
+M a few days with tests. All forks are GPL-3.0 like this repo; name the author in the commit
+("based on <fork>@<sha>") and rewrite instead of copying, since the code bases differ a lot.
+
+**Take, in this order** (local Bluetooth first, as agreed)
+
+| Rank | What | Size | Why |
+|---|---|---|---|
+| 1 | README "Setting up" (N2) | S, docs | Our text says an account and a tracker are required, which the one real installation (four AirTags, no account) contradicts; it also lacks the restart after install and where to get keys. |
+| 2 | Presence only from chosen Bluetooth proxies (N9, `martinhoess@cef8364`, `2e8025c`) | M | Fits the evening presence check: a proxy outside the home must not count as present. Read in full. Our version has to gate `_mark_seen` for live and restored observations and make `_read_history` source-aware; additive option, no migration, no entity id changes. Tests for presence and options flow. Show the active sources somewhere, since an offline chosen proxy otherwise fails silently. |
+| 3 | First Apple fetch only after Home Assistant has started (N4 part 1, #80 `amiel-35@016f80a`) | S | `schedule_refresh` (`coordinator.py:181`) is a plain `call_later`. Do not defer the local candidate build (part 2): our derivation is paced and presence should recover early after a restart; measure on the real installation first. |
+| 4 | Distinct error for Apple refusing with 429 or 5xx (A7, idea of wanderdev0 `3c2b492`, `bcb0787`) | S | Today a refused 2FA submit ends as "2fa_invalid" and tells the user the code was wrong (`config_flow.py:1379`), and a refused GSA request is a generic protocol error. A small `UnhandledProtocolError` subclass with the status, raised from our `_gsa_request` and a 2FA override, and a form error "wait, do not retype". No automatic retry (wasted codes and devices), no Retry-After parsing (nobody saw Apple send it). |
+| 5 | Secondary-key alignment overshoot (N1, FindMy.py#275) | M | Same flaw in `SearchWindow.update_alignment` (`key_cache.py:1055`); a user reports two tags without a location for a week. Matters once an account fetches. Reimplement rather than wait if upstream stays silent. |
+| 6 | `localizedError` and `description` of the mobileme answer treated as a failure and shown (wanderdev0 `02d6d60`) | S | Our `_login_mobileme` reads only the status fields. Skip the terms-of-service flow of that fork: untested by its author. |
+
+**Decide first**
+
+- `account.json` import (A8, `GlintsCraft@7d8e0de`, read in full): worth it only when a session from elsewhere keeps fetching with our stack, which is unverified. Must be rewritten: drop the password before the account object exists, upload through our redaction (their debug line logs the upload id), our restore path. Not before sign-in works.
+- Pause switches per account or device (N3, `GlintsCraft@dffe564`): little value next to R1 and `budget.py`; adds two entity families to the contract test.
+- Position smoothing (N10, `coxtor@c463e2b`): only as an extra, disabled-by-default entity, and it needs several stored reports (`last_reports.py`, compare N7 and S6).
+- `devices.json` parser for OpenHaystack tags (N11, `coxtor@c3d5831`): small if done as a converter to our existing pre-generated rolling accessory; skip their aggregate type and the bulk flow.
+- Reports as an attribute (N7) and the advertised key tail (N8): privacy decision first.
+- `get_2fa_methods` guard: if the SMS method listing fails while trusted-device 2FA is available, offer only the trusted device. About 10 lines; do it only when someone reports a 403 there.
+- `X-Apple-I-MD-M` on Grand Slam requests (A2): on hold at the owner's request; first thing to try on an HTTP 503 during sign-in.
+
+**Watch**
+
+- Resync answers (hsc 434, ec -22421, "Anisette Resync Required", `os-findmy-e` EVIDENCE.md): we have no handling; the cause there was a frozen clock. Unverified whether our emulator reads the real clock.
+- OpenTagViewer#236: an accepted 2FA code followed by 2FA again; our flow would show "2fa_invalid".
+- A configurable HTTP timeout: widen the two sessions in `experimental_macos.py` (5 s) to about 15 s only if someone reports timeouts; keep the provisioning timeout, a retry there registers another device.
+- Upstream releases of the macOS backend, `apple-auth` (A11), `anisette-native` (A10).
+
+**Skip**
+
+- Everything already covered (see below), `coxtor` firmware sensors, automation events and the one-tracker-per-tag rewrite (it would change pinned entity ids and attributes), `lonsdaleite` local-presence branches (earlier drafts of merged upstream PRs #56 to #58), `mk-maddin` and `declan-ruediger` (nothing beyond what we cover), the iCloud keychain import (declined, FindMy.py#173).
+- Sign-in fixes of the FindMy.py forks: every one is already in `experimental_macos.py` (akd client info, hsc 409, uid/devid sync, provider headers, unpooled Grand Slam, missing token). Nothing there that our backend still lacks except the items in the first table.
 
 ## Sign-in (see STATUS.md, "Open")
 
