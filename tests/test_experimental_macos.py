@@ -1082,6 +1082,23 @@ async def test_damaged_mobileme_answer_names_the_field_only(body, field):
     assert isinstance(error.value, config_flow._FLOW_ERRORS)
 
 
+@pytest.mark.parametrize("status", [429, 503])
+async def test_a_refused_request_is_told_apart_in_the_form(status):
+    account = _authenticated_account()
+    reply = HttpResponse(status, b"<html></html>")
+    account._http.post = AsyncMock(return_value=reply)
+    account._gsa_http.post = AsyncMock(return_value=reply)
+    try:
+        with pytest.raises(mac.UnhandledProtocolError) as sign_in:
+            await account._gsa_request({"o": "init"})
+        with pytest.raises(mac.UnhandledProtocolError) as mobileme:
+            await account._login_mobileme()
+    finally:
+        await account.close()
+    assert config_flow._refused_status(sign_in.value) == status
+    assert config_flow._refused_status(mobileme.value) == status
+
+
 @pytest.mark.parametrize(
     ("reply", "message"),
     [

@@ -99,6 +99,7 @@
       "invalid_dev_key": "Invalid key specified",
       "cannot_connect": "Could not connect to Apple or the Anisette server. Please check your network and try again",
       "protocol_error": "Apple sent an unexpected response. Please try again later; if this persists, please report it",
+      "apple_refused": "Apple did not process the request ({apple_message}). That usually means that its server is overloaded or gets too many requests, not that the password or the code is wrong. Wait a while before you try again; repeating it at once can make it worse. If the code has expired by then, start the sign-in over.",
       "invalid_anisette_url": "The Anisette URL is invalid or does not point to an Anisette server. Special characters in its user name or password have to be percent-encoded.",
       "invalid_2fa_method": "Please select one of the offered 2FA methods",
       "login_incomplete": "The login did not complete. Please try again",

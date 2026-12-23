@@ -43,6 +43,7 @@ from findmy import (
     RemoteAnisetteProvider,
     UnhandledProtocolError,
 )
+from findmy.util.http import HttpResponse
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import AbortFlow
@@ -407,6 +408,8 @@ LOGIN_ERRORS = [
     (aiohttp.ClientConnectionError("no route"), None, "cannot_connect"),
     (TimeoutError(), None, "cannot_connect"),
     (UnhandledProtocolError("status 503"), None, "protocol_error"),
+    (UnhandledProtocolError("Error response for GSA request: 503"), None, "apple_refused"),
+    (UnhandledProtocolError("Error response for GSA request: 403"), None, "protocol_error"),
     (aiohttp.InvalidURL("http://"), "http://ani.example", "invalid_anisette_url"),
     # A remote URL that serves something other than Anisette JSON.
     (_HTML_ERROR, "http://ani.example", "invalid_anisette_url"),
@@ -479,6 +482,7 @@ async def test_2fa_methods_failure_returns_to_login(hass, accounts):
     ("error", "expected"),
     [
         (UnhandledProtocolError("status 500"), "protocol_error"),
+        (UnhandledProtocolError("SMS 2FA request failed: 429"), "apple_refused"),
         (aiohttp.ClientConnectionError(), "cannot_connect"),
     ],
 )
@@ -514,6 +518,75 @@ async def test_empty_2fa_code_stays_on_submit_step(hass, accounts):
     # Was "2fa_submit", a step that does not exist.
     assert result["step_id"] == "acc_2fa_submit"
     assert result["errors"] == {"base": "2fa_invalid"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "expected", "shown"),
+    [
+        ("SMS 2FA request failed: 429", "apple_refused", "HTTP 429"),
+        ("SMS 2FA request failed: 503", "apple_refused", "HTTP 503"),
+        ("Error response for GSA request: 502", "apple_refused", "HTTP 502"),
+        # Apple looked at the code.
+        ("SMS 2FA request failed: 401", "2fa_invalid", "no details"),
+        ("SMS 2FA request failed: 412", "2fa_invalid", "no details"),
+        ("Unexpected state after submitting 2FA: 500", "2fa_invalid", "no details"),
+    ],
+)
+async def test_a_refused_2fa_request_is_not_a_wrong_code(
+    hass, accounts, caplog, text, expected, shown
+):
+    flow, account = await _flow_at_2fa_request(hass, accounts)
+    await flow.async_step_acc_2fa_request({"method_id": "0"})
+    account.sms.submit.side_effect = UnhandledProtocolError(text)
+
+    result = await flow.async_step_acc_2fa_submit({"code": CODE})
+
+    assert result["step_id"] == "acc_2fa_submit"
+    assert result["errors"] == {"base": expected}
+    assert (result.get("description_placeholders") or {})["apple_message"] == shown
+    # The integration does not repeat it by itself.
+    assert account.sms.submit.await_count == 1
+    assert CODE not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        UnhandledProtocolError(),
+        UnhandledProtocolError("com.apple.mobileme login failed with status 503: no"),
+        TimeoutError("SMS 2FA request failed: 503"),
+    ],
+)
+def test_only_a_refused_request_has_a_refused_status(error):
+    assert config_flow._refused_status(error) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 500, 503])
+async def test_the_library_still_words_http_errors_as_expected(status):
+    """The status is read from the text of the pinned library's errors."""
+    anisette = MagicMock(client="client")
+    anisette.get_cpd = AsyncMock(return_value={})
+    anisette.get_headers = AsyncMock(return_value={})
+    anisette.close = AsyncMock()
+    account = AsyncAppleAccount(anisette=anisette)
+    account._login_state_data = {"adsid": "adsid", "idms_token": "token"}
+    reply = HttpResponse(status, b"")
+    account._http = MagicMock(
+        post=AsyncMock(return_value=reply),
+        request=AsyncMock(return_value=reply),
+        close=AsyncMock(),
+    )
+    try:
+        with pytest.raises(UnhandledProtocolError) as sign_in:
+            await account._gsa_request({"o": "init"})
+        with pytest.raises(UnhandledProtocolError) as second_factor:
+            await account._sms_2fa_request("GET", "https://apple.invalid")
+    finally:
+        await account.close()
+    assert config_flow._refused_status(sign_in.value) == status
+    assert config_flow._refused_status(second_factor.value) == status
 
 
 @pytest.mark.asyncio

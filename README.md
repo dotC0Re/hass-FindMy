@@ -87,6 +87,10 @@ The default Android backend remains affected. The experimental macOS option belo
 provides an alternative that still needs live verification. Local Bluetooth tracking
 does not need an account and is not affected.
 
+If the form says that Apple did not process the request (HTTP 429 or 5xx), Apple's server turned the
+request away without looking at it. Your password or code is probably fine: wait a while and try again
+then. The integration never repeats such a request by itself.
+
 ## Integrated Anisette provider
 
 Without a remote Anisette server the integration emulates one, which needs a library bundle from

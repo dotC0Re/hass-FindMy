@@ -275,6 +275,32 @@ def _anisette_failure(err: BaseException) -> str | None:
     return _tame(described)
 
 
+# How FindMy.py and the experimental macOS backend word a request that Apple answered with an
+# HTTP error. The library has no exception for it that carries the status, so it is read from
+# the text; a test runs the pinned library to notice when the wording changes.
+_HTTP_FAILURE = re.compile(
+    r"(?:SMS 2FA request failed|Error response for (?:GSA request|MobileMe login)): (\d{3})\b"
+)
+_HTTP_TOO_MANY_REQUESTS = 429
+_HTTP_SERVER_ERRORS = range(500, 600)
+
+
+def _refused_status(err: BaseException) -> int | None:
+    """The HTTP status if Apple did not process a request, or None for any other failure.
+
+    Too many requests and server errors say nothing about the password or the code that was
+    sent. Other statuses do: Apple answers a wrong 2FA code with one of them.
+    """
+    if not isinstance(err, UnhandledProtocolError):
+        return None
+    match = _HTTP_FAILURE.match(str(err))
+    if match is None:
+        return None
+    status = int(match[1])
+    refused = status == _HTTP_TOO_MANY_REQUESTS or status in _HTTP_SERVER_ERRORS
+    return status if refused else None
+
+
 def _is_flow_error(err: BaseException) -> bool:
     """Whether a failure is one the user can fix or retry, see ``_error_key``."""
     return (
@@ -374,6 +400,10 @@ def _error_key(  # noqa: PLR0911  # one return per kind of failure reads best as
     if isinstance(err, aiohttp.ClientError | TimeoutError):
         _LOGGER.warning("Connection error during %s: %s", action, _describe(err))
         return "cannot_connect"
+    refused = _refused_status(err)
+    if refused is not None:
+        _LOGGER.warning("Apple did not process the request during %s: HTTP %d", action, refused)
+        return "apple_refused"
     _LOGGER.error("Unexpected response from Apple during %s", action, exc_info=err)
     return "protocol_error"
 
@@ -870,6 +900,8 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         elif isinstance(err, MacOSBackendError):
             # The text of a refused provisioning quotes Apple's status as it was received.
             self._rejection = _tame(str(err))
+        elif (refused := _refused_status(err)) is not None:
+            self._rejection = f"HTTP {refused}"
         else:
             self._rejection = _anisette_failure(err)
         return _error_key(err, action, remote_anisette=remote_anisette, email=self._login_email)
@@ -877,8 +909,9 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def _error_placeholders(self) -> dict[str, str]:
         """What the texts of the form errors refer to; needed by every form that shows one."""
         return {
-            # Used by the texts of the invalid_auth, anisette_failed and macos_* errors that
-            # quote what went wrong. For the macOS backend that is not always Apple's word.
+            # Used by the texts of the invalid_auth, apple_refused, anisette_failed and macos_*
+            # errors that quote what went wrong. For the macOS backend that is not always
+            # Apple's word.
             "apple_message": self._rejection or _NO_REJECTION_DETAILS,
             # Used by the text of the find_my_token_missing error.
             "issue_tracker_url": _ISSUE_TRACKER_URL,
@@ -1376,8 +1409,9 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         except Exception as err:
             if not _is_flow_error(err):
                 raise
-            if isinstance(err, UnhandledProtocolError):
-                # Apple answers a wrong code with an unexpected status code.
+            if isinstance(err, UnhandledProtocolError) and _refused_status(err) is None:
+                # Apple answers a wrong code with an unexpected status code. One that means
+                # that Apple did not look at the code is told apart: see _refused_status.
                 _LOGGER.warning("2FA code was rejected", exc_info=True)
                 error = "2fa_invalid"
             else:
