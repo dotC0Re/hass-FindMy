@@ -257,7 +257,7 @@ async def test_damaged_record_in_the_file_costs_no_key_and_is_overwritten(
     window = await hass.async_add_executor_job(accessory.search_window, now)
     plain = FindMyAccessory.from_json(data)
     for index in range(window.lowest, window.highest + 1):
-        assert {k.private_key_bytes for k in window.keys_at(index)} == {
+        assert {k.private_key_bytes for k in window.index_keys(index)} == {
             k.private_key_bytes for k in plain.keys_at(index)
         }
     # The next save writes the accessory's own checkpoints, which verify.

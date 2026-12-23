@@ -176,19 +176,29 @@ def test_search_window_holds_the_range_and_the_keys_findmy_would_search(
     assert type(window) is SearchWindow
     assert window.accessory is cached
     assert (window.lowest, window.highest) == (plain.get_min_index(start), plain.get_max_index(now))
-    # Whatever moment FindMy.py asks about, the bounds are those the window was cut with.
-    assert window.get_min_index(now - timedelta(days=30)) == window.lowest
-    assert window.get_max_index(now + timedelta(days=30)) == window.highest
+    # Whatever moment FindMy.py asks about, it searches the whole window and every key of it.
+    searched = range(
+        window.get_min_index(now - timedelta(days=30)),
+        window.get_max_index(now + timedelta(days=30)) + 1,
+    )
+    everything = set[KeyPair]().union(
+        *(plain.keys_at(ind) for ind in range(window.lowest, window.highest + 1))
+    )
+    found = set[KeyPair]().union(*(window.keys_at(position) for position in searched))
+    assert describe(found) == describe(everything)
+    assert len(searched) == len(everything)
+    assert window.keys_at(searched.start - 1) == set()
+    assert window.keys_at(searched.stop) == set()
     for ind in (window.lowest, (window.lowest + window.highest) // 2, window.highest):
-        assert describe(window.keys_at(ind)) == describe(plain.keys_at(ind))
-    assert window.keys_at(window.lowest - 1) == set()
-    assert window.keys_at(window.highest + 1) == set()
+        assert describe(window.index_keys(ind)) == describe(plain.keys_at(ind))
+    assert window.index_keys(window.lowest - 1) == set()
+    assert window.index_keys(window.highest + 1) == set()
 
     # Searching it derives nothing, and the caller owns the sets it gets.
     derivations.clear()
     for ind in range(window.highest, window.lowest - 1, -1):
-        window.keys_at(ind).clear()
-        assert len(window.keys_at(ind)) == 3
+        window.index_keys(ind).clear()
+        assert len(window.index_keys(ind)) == 3
     assert derivations == []
 
 
@@ -204,11 +214,11 @@ def test_search_window_is_independent_of_the_accessory_it_was_cut_from() -> None
     # The fetch finds reports; FindMy.py reports the alignment to what it searched.
     nothing_found = window.found_alignment
     assert nothing_found is None
-    window.update_alignment(now - timedelta(minutes=30), window.highest - 2)
-    window.update_alignment(now - timedelta(minutes=10), window.highest - 1)
+    window.note_sighting(now - timedelta(minutes=30), window.highest - 2, window.highest - 2)
+    window.note_sighting(now - timedelta(minutes=10), window.highest - 1, window.highest - 1)
     # Older or lower than what is known: ignored, as FindMyAccessory does.
-    window.update_alignment(now - timedelta(minutes=20), window.highest)
-    window.update_alignment(now, window.highest - 3)
+    window.note_sighting(now - timedelta(minutes=20), window.highest, window.highest)
+    window.note_sighting(now, window.highest - 3, window.highest - 3)
 
     found = window.found_alignment
     assert found is not None
@@ -222,7 +232,7 @@ def test_search_window_is_independent_of_the_accessory_it_was_cut_from() -> None
 
     assert (window.lowest, window.highest) == bounds
     assert window._keys == keys
-    assert len(window.keys_at(window.lowest)) == 3
+    assert len(window.index_keys(window.lowest)) == 3
     # Applied afterwards, the older alignment of the window does not undo the newer one.
     cached.update_alignment(*found)
     assert cached.alignment == (now, bounds[1] + 40)
@@ -234,9 +244,9 @@ def test_report_that_changes_nothing_is_no_found_alignment() -> None:
     window = cached.search_window(now)
     date, index = cached.alignment
 
-    window.update_alignment(date - timedelta(hours=1), index + 1)
-    window.update_alignment(date + timedelta(hours=1), index - 1)
-    window.update_alignment(date, index)
+    window.note_sighting(date - timedelta(hours=1), index + 1, index + 1)
+    window.note_sighting(date + timedelta(hours=1), index - 1, index - 1)
+    window.note_sighting(date, index, index)
 
     assert window.found_alignment is None
 
@@ -550,18 +560,17 @@ def test_catch_up_window_has_its_own_keys(derivations: list[int]) -> None:
     assert cached._key_cache == top_keys
     assert cached._secondary_cache == top_secondary
 
-    start = now - timedelta(days=7)
-    assert (window.get_min_index(start), window.get_max_index(now)) == (lowest, highest)
+    assert (window.lowest, window.highest) == (lowest, highest)
     assert window.accessory is cached
     for ind in (lowest, (lowest + highest) // 2, highest):
-        assert describe(window.keys_at(ind)) == describe(plain.keys_at(ind))
-    assert window.keys_at(lowest - 1) == set()
-    assert window.keys_at(highest + 1) == set()
+        assert describe(window.index_keys(ind)) == describe(plain.keys_at(ind))
+    assert window.index_keys(lowest - 1) == set()
+    assert window.index_keys(highest + 1) == set()
 
     # Searching the window and the top window afterwards finds finished keys only.
     derivations.clear()
     for ind in range(highest, lowest - 1, -1):
-        assert len(window.keys_at(ind)) == 3
+        assert len(window.index_keys(ind)) == 3
     for ind in top_keys:
         _ = cached.keys_at(ind)
     assert derivations == []
@@ -575,7 +584,7 @@ def test_report_in_a_catch_up_window_closes_the_gap() -> None:
 
     # What FindMy.py does with a report it found under a key of the window, on the worker
     # thread, and what the coordinator does with the result on the event loop.
-    window.update_alignment(now - timedelta(hours=1), true_index)
+    window.note_sighting(now - timedelta(hours=1), true_index, true_index)
     assert cached._alignment_index != true_index
     found = window.found_alignment
     assert found is not None

@@ -990,12 +990,29 @@ class CachedFindMyAccessory(FindMyAccessory):
         self._catch_up_cursor = window.lowest - 1
 
 
+class _SearchPosition(NamedTuple):
+    """One key of a window, with the key indices at which the accessory may use it."""
+
+    key: CachedKeyPair
+    lowest: int
+    highest: int
+
+
 class SearchWindow(RollingKeyPairSource):
     """A fixed range of key indices of an accessory with finished keys, made for one fetch.
 
     FindMy.py searches whatever lies between the lowest and the highest index a key source
-    reports. A window reports the bounds it was cut with and hands out the keys it was given,
-    so searching it derives nothing and reads nothing that another thread may change.
+    reports. A window reports fixed bounds and hands out the keys it was given, so searching
+    it derives nothing and reads nothing that another thread may change.
+
+    What FindMy.py sees as an index is a position in the window here, one per key. It passes the
+    index of a report's key back to :meth:`update_alignment` and does not say which key that
+    was. With the key indices themselves, a report under a secondary key could not be told from
+    one under the primary key of the same index, although it only shows that the accessory was
+    somewhere within two days of indices. FindMy.py takes the highest of them, which puts the
+    alignment up to two days ahead of the accessory, and since an alignment only moves forwards
+    the accessory is not found until it catches up (FindMy.py #273, #275). A position stands for
+    one key and therefore for the exact range that a report under it proves.
 
     A window is used by one thread at a time: it is made in an executor thread, searched on the
     FindMy worker thread and read on the event loop when the fetch is over. The accessory it
@@ -1014,11 +1031,39 @@ class SearchWindow(RollingKeyPairSource):
         self._lowest: int = lowest
         self._highest: int = highest
         self._keys: dict[int, tuple[CachedKeyPair, ...]] = keys
+        self._positions: list[_SearchPosition] = self._lay_out(keys)
         # The alignment of the accessory when the window was cut, moved on by the reports the
         # fetch finds. Always replaced as a whole, so every value read from it is a pair that
         # was really observed.
         self._initial_alignment: tuple[datetime, int] = alignment
         self._alignment: tuple[datetime, int] = alignment
+
+    @staticmethod
+    def _lay_out(keys: Mapping[int, tuple[CachedKeyPair, ...]]) -> list[_SearchPosition]:
+        """Every key once, in the order of the indices; FindMy.py searches from the end.
+
+        A secondary key comes right after the highest index that has it, so it is searched with
+        that index, as FindMy.py does it for an accessory.
+        """
+        newest_first: list[_SearchPosition] = []
+        placed: set[int] = set()
+        for ind in sorted(keys, reverse=True):
+            primary, *secondary = keys[ind]
+            # The keys of a day d are the secondary keys d + 1 and d + 2, see
+            # FindMyAccessory._secondary_keys_at. Number s is thus shared by days s - 2 and s - 1.
+            for number, key in enumerate(secondary, start=ind // _SECONDARY_KEY_SPAN + 1):
+                if number not in placed:
+                    placed.add(number)
+                    newest_first.append(
+                        _SearchPosition(
+                            key,
+                            max((number - 2) * _SECONDARY_KEY_SPAN, 0),
+                            number * _SECONDARY_KEY_SPAN - 1,
+                        )
+                    )
+            newest_first.append(_SearchPosition(primary, ind, ind))
+        newest_first.reverse()
+        return newest_first
 
     @property
     def accessory(self) -> CachedFindMyAccessory:
@@ -1043,27 +1088,54 @@ class SearchWindow(RollingKeyPairSource):
         """
         return None if self._alignment == self._initial_alignment else self._alignment
 
+    def index_keys(self, index: int) -> set[KeyPair]:
+        """The keys the window holds for a key index, as ``keys_at`` of the accessory."""
+        return set(self._keys.get(index, ()))
+
+    def note_sighting(self, seen_at: datetime, lowest: int, highest: int) -> None:
+        """Take over that the index of the accessory was within a range at a moment.
+
+        An alignment ``(date, index)`` says two things about any later moment: the accessory is
+        at ``index`` or above, and at most one index per 15 minutes since ``date`` above it. A
+        sighting narrows both down. The new index is the lower end of the range, unless the
+        accessory was known to be further already. The new date is the latest one that keeps the
+        upper limit at or above the upper end of the range, unless the clock limits it more.
+        For a primary key, whose range is a single index, that is the sighting itself.
+
+        Like ``FindMyAccessory.update_alignment``, nothing moves backwards. The accessory
+        applies that rule again to the result, so an alignment it got from Bluetooth in the
+        meantime is not overwritten by an older one.
+        """
+        date, current = self._alignment
+        if seen_at < date or highest < current:
+            return
+        index = max(lowest, current)
+        interval = self._accessory.interval
+        # The upper limit the known alignment implies, expressed as a date for the new index. It
+        # is after the sighting only if that contradicts the alignment; then the range counts.
+        by_clock = date + (index - current) * interval
+        by_range = seen_at - (highest - index) * interval
+        self._alignment = (max(by_range, date if by_clock > seen_at else by_clock), index)
+
+    # What follows is the interface FindMy.py searches through. An index is a position here.
+
     @override
     def get_min_index(self, dt: datetime) -> int:
-        return self._lowest
+        return 0
 
     @override
     def get_max_index(self, dt: datetime) -> int:
-        return self._highest
+        return len(self._positions) - 1
 
     @override
     def update_alignment(self, dt: datetime, index: int) -> None:
-        # Same rule as FindMyAccessory.update_alignment, which FindMy.py calls once per report
-        # and index: only ever forwards. The accessory applies the rule again to the result, so
-        # an alignment it got from Bluetooth in the meantime is not overwritten by an older one.
-        date, current = self._alignment
-        if dt < date or index < current:
-            return
-        self._alignment = (dt, index)
+        # Called once per report and position of its key, on the FindMy worker thread.
+        position = self._positions[index]
+        self.note_sighting(dt, position.lowest, position.highest)
 
     @override
     def keys_at(self, ind: int) -> set[KeyPair]:
-        return set(self._keys.get(ind, ()))
+        return {self._positions[ind].key} if 0 <= ind < len(self._positions) else set()
 
     @override
     def __repr__(self) -> str:

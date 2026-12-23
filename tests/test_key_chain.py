@@ -69,7 +69,7 @@ def cached(data: FindMyAccessoryMapping) -> CachedFindMyAccessory:
 def window_keys(accessory: CachedFindMyAccessory, now: datetime) -> dict[int, set[bytes]]:
     window = accessory.search_window(now)
     return {
-        ind: {key.private_key_bytes for key in window.keys_at(ind)}
+        ind: {key.private_key_bytes for key in window.index_keys(ind)}
         for ind in range(window.lowest, window.highest + 1)
     }
 

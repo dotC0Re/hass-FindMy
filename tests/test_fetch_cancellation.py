@@ -158,7 +158,7 @@ async def test_unloading_an_account_cancels_its_fetch_instead_of_waiting(
         # The reports found so far realign the window; the fetch then hangs.
         for source in sources:
             if isinstance(source, SearchWindow):
-                source.update_alignment(datetime.now(tz=UTC), source.highest)
+                source.note_sighting(datetime.now(tz=UTC), source.highest, source.highest)
         return await gate.fetch(sources)
 
     library = apple[JANE][0]
@@ -332,7 +332,7 @@ async def test_report_of_a_device_reloaded_during_the_fetch_reaches_its_new_obje
         for source in sources:
             reports[source] = None
             if type(source) is SearchWindow:
-                source.update_alignment(seen_at, source.highest)
+                source.note_sighting(seen_at, source.highest, source.highest)
                 found.append((seen_at, source.highest))
                 reports[source] = report
         return reports

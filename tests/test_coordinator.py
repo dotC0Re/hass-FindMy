@@ -591,7 +591,7 @@ async def test_fetch_runs_on_the_worker_thread_with_objects_made_for_it(
     now = datetime.now(tz=UTC)
     assert window.accessory is cached
     assert window.highest == cached.get_max_index(now)
-    assert window.keys_at(window.highest) == cached.keys_at(window.highest)
+    assert window.index_keys(window.highest) == cached.keys_at(window.highest)
     # An accessory without cache is searched through a copy.
     assert by_type[FindMyAccessory] == plain
     assert by_type[FindMyAccessory] is not plain
@@ -869,7 +869,7 @@ async def test_alignment_found_before_a_failure_is_kept(
     async def fetch(sources: list[object]) -> dict[object, object]:
         for source in sources:
             if isinstance(source, SearchWindow):
-                source.update_alignment(now, seen_index)
+                source.note_sighting(now, seen_index, seen_index)
             else:
                 cast("FindMyAccessory", source).update_alignment(now, plain_index)
         raise aiohttp.ClientConnectionError
