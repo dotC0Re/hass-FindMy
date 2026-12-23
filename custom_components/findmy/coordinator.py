@@ -24,7 +24,9 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, final, override
 
 import aiohttp
+from homeassistant.core import CoreState, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -49,7 +51,7 @@ from .worker import WorkerNotRunningError, notify_job_start
 if TYPE_CHECKING:
     from asyncio import TimerHandle
 
-    from homeassistant.core import HomeAssistant
+    from homeassistant.core import CALLBACK_TYPE, HomeAssistant
 
     from .account import AccountRuntime, FetchSource
     from .budget import FetchBudget
@@ -174,17 +176,41 @@ class FindMyCoordinator(DataUpdateCoordinator[FindMyLocationData | None]):
         self._storage = storage
 
         self._refresh_handle: TimerHandle | None = None
+        # Set while a refresh waits for the end of the start of Home Assistant.
+        self._unsub_started: CALLBACK_TYPE | None = None
         # The fetch of the refresh that is running, and the account it uses; see
         # async_cancel_fetch.
         self._running_fetch: tuple[AccountRuntime, asyncio.Task[_FetchResult]] | None = None
 
+    @property
+    def _home_assistant_starts(self) -> bool:
+        """Whether Home Assistant has not finished its start yet; nothing is fetched until then."""
+        return self.hass.state in {CoreState.not_running, CoreState.starting}
+
+    @callback
+    def _async_home_assistant_started(self, _hass: HomeAssistant) -> None:
+        """Plan the refresh that the setup of the entries asked for during the start."""
+        self._unsub_started = None
+        self.schedule_refresh()
+
     def schedule_refresh(self, delay_seconds: float = 10.0) -> None:
-        """Schedule a refresh after a quiet period."""
+        """Schedule a refresh after a quiet period.
+
+        While Home Assistant starts, the period begins when the start is over: a fetch signs
+        requests, derives keys and may load the Anisette libraries, which would compete with
+        the setup of everything else. Local presence does not depend on it.
+        """
         if self._refresh_handle is not None:
             self._refresh_handle.cancel()
             self._refresh_handle = None
         if self._shutdown_requested:
             # An entry set up while Home Assistant stops; it would not refresh anyway.
+            return
+        if self._home_assistant_starts:
+            if self._unsub_started is None:
+                self._unsub_started = async_at_started(
+                    self.hass, self._async_home_assistant_started
+                )
             return
 
         def _request_refresh() -> None:
@@ -221,6 +247,9 @@ class FindMyCoordinator(DataUpdateCoordinator[FindMyLocationData | None]):
         if self._refresh_handle is not None:
             self._refresh_handle.cancel()
             self._refresh_handle = None
+        if self._unsub_started is not None:
+            self._unsub_started()
+            self._unsub_started = None
         await super().async_shutdown()
 
     def _fetchable_accounts(self) -> list[AccountRuntime]:
@@ -266,6 +295,13 @@ class FindMyCoordinator(DataUpdateCoordinator[FindMyLocationData | None]):
         after the other. Only accounts in the rotation count; counting one that rests would
         fetch the others too often.
         """
+        if self._home_assistant_starts:
+            # The first entity would start this timer, which is a second for an account that is
+            # due. The refresh that waits for the end of the start plans the next one.
+            self.update_interval = None
+            self._async_unsub_refresh()
+            return
+
         rotation = self._rotation()
         if not rotation:
             _LOGGER.debug("No Apple account can fetch; not scheduling any refresh")
@@ -495,6 +531,10 @@ class FindMyCoordinator(DataUpdateCoordinator[FindMyLocationData | None]):
             # A refresh that was asked for while Home Assistant stops. Scheduled refreshes
             # and those after the shutdown of this coordinator never get here.
             _LOGGER.debug("Home Assistant is stopping; not fetching location reports")
+            return self.data or {}
+        if self._home_assistant_starts:
+            # A refresh asked for by something else than the setup of an entry.
+            _LOGGER.debug("Home Assistant is starting; not fetching location reports yet")
             return self.data or {}
         try:
             return await self._async_fetch_with_next_account(budget)

@@ -33,7 +33,7 @@ from findmy import AsyncAppleAccount, FindMyAccessory, KeyPair, KeyPairType, Log
 from homeassistant import core as ha_core
 from homeassistant import loader
 from homeassistant.config_entries import SOURCE_USER, ConfigEntries, ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers import frame
 
 from custom_components.findmy import coordinator as coordinator_module
@@ -146,6 +146,8 @@ async def hass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGenerato
         monkeypatch.setattr(frame, "report_usage", lambda *_args, **_kwargs: None)
     instance.config_entries = ConfigEntries(instance, {})
     await instance.config_entries.async_initialize()
+    # Entries are set up as if added later; tests about the start of Home Assistant go back.
+    instance.set_state(CoreState.running)
 
     yield instance
 

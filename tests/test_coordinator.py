@@ -33,7 +33,7 @@ from findmy import (
     UnhandledProtocolError,
 )
 from findmy.reports.reports import LocationReportsFetcher
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers import frame
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
@@ -79,6 +79,8 @@ async def hass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGenerato
     # Stands in for the config entry registry; tests set the entries they need.
     instance.config_entries = MagicMock()
     instance.config_entries.async_get_entry.return_value = None
+    # Nothing is fetched before the start is over.
+    instance.set_state(CoreState.running)
     yield instance
     # Also stops the worker thread the storage started.
     await instance.async_stop(force=True)

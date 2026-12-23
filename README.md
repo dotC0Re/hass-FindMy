@@ -124,6 +124,9 @@ reduce the risk of being banned by Apple. If you want to increase the tracker up
 to add additional accounts. These accounts will divide the available time; 2 accounts will generate updates every
 7.5 minutes, 3 will update every 5 minutes, etc.
 
+Nothing is fetched while Home Assistant starts; the first fetch is planned once the start is over. Local
+Bluetooth tracking does not wait for that.
+
 The limit is kept across restarts and reloads. If Home Assistant restarts shortly after a fetch, the first
 fetch waits until 15 minutes have passed since the last one of that account. Until then the trackers show
 the last location known before the restart, with its original timestamp. That location is kept in

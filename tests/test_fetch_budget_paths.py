@@ -18,7 +18,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from findmy import KeyPair, UnauthorizedError
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE, EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import (
+    EVENT_HOMEASSISTANT_FINAL_WRITE,
+    EVENT_HOMEASSISTANT_STARTED,
+    EVENT_HOMEASSISTANT_STOP,
+)
 from homeassistant.core import CoreState
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
@@ -558,3 +562,61 @@ async def test_fetch_that_reached_the_worker_counts_however_it_ends(  # noqa: PL
     fetch_clock.advance(timedelta(minutes=14))
     await coordinator.async_refresh()
     assert fetches(apple) == 1
+
+
+@pytest.mark.parametrize("state", [CoreState.not_running, CoreState.starting])
+async def test_nothing_is_fetched_before_home_assistant_has_started(
+    hass: HomeAssistant,
+    platforms: MagicMock,
+    apple: Apple,
+    fetch_clock: FetchClock,
+    state: CoreState,
+) -> None:
+    """The entries set up during the start share one fetch, planned when the start is over."""
+    hass.set_state(state)
+    storage = await start(hass)
+    coordinator = storage.coordinator
+    # Due at once: without the wait, the first entity would start a timer of a second.
+    storage.budget.record_fetch(
+        account_budget_id("jane@example.com"), fetch_clock.now - timedelta(hours=1)
+    )
+    assert await async_setup_entry(hass, account_entry(hass)) is True
+    listen(coordinator)
+    assert await async_setup_entry(hass, account_entry(hass, "john@example.com")) is True
+
+    assert coordinator._refresh_handle is None
+    assert coordinator._unsub_refresh is None
+    # Something else asks for a refresh.
+    await coordinator.async_refresh()
+    assert fetches(apple) == 0
+    assert coordinator.last_update_success is True
+    assert coordinator._unsub_refresh is None
+
+    hass.set_state(CoreState.running)
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await hass.async_block_till_done()
+    assert fetches(apple) == 0  # the quiet period of ten seconds begins now
+
+    await run_delayed_refresh(hass, coordinator)
+    assert fetches(apple) + fetches(apple, "john@example.com") == 1
+    # From here on the schedule runs as usual.
+    assert coordinator._unsub_refresh is not None
+
+
+async def test_stopping_during_the_start_drops_the_waiting_refresh(
+    hass: HomeAssistant, platforms: MagicMock, apple: Apple, fetch_clock: FetchClock
+) -> None:
+    hass.set_state(CoreState.starting)
+    storage = await start(hass)
+    coordinator = storage.coordinator
+    assert await async_setup_entry(hass, account_entry(hass)) is True
+    assert coordinator._unsub_started is not None
+
+    await coordinator.async_shutdown()
+    assert coordinator._unsub_started is None
+    hass.set_state(CoreState.running)
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await hass.async_block_till_done()
+
+    assert coordinator._refresh_handle is None
+    assert fetches(apple) == 0

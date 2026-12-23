@@ -3,7 +3,7 @@
 Where the refactoring stands. The finding IDs (S1, R1, …) come from the
 [code review](CODE_REVIEW.md) and the [refactoring strategy](REFACTORING_STRATEGY.md).
 
-Last updated: 2026-12-06, after the second round of fixes for the review of the experimental macOS backend (see "Experimental macOS backend").
+Last updated: 2026-12-23, after the proxy selection for local presence and the wait of the first fetch for the start of Home Assistant.
 
 ## Done
 
@@ -63,8 +63,9 @@ Last updated: 2026-12-06, after the second round of fixes for the review of the 
 | S5 (documentation) | The README says that local presence is not a security feature and why. |
 | review G14 | The workflows pin every action by commit, with the version in a comment; the pins are raised by hand. The two validators (hassfest, HACS) still start the current image of their project, on purpose, and their jobs can only read the repository. |
 | — | Local presence can be limited to chosen Bluetooth adapters and proxies (option "Bluetooth adapters and proxies" of a rolling-key device, `sources` attribute of the presence sensor): a sighting by any other scanner still gives the address, state and battery but does not make the accessory present. Based on the idea of `martinhoess/hass-FindMy@cef8364`, written for this code base with tests. The README's "Setting up" no longer says that an account is required. Not verified on the real installation. |
+| — | Nothing is fetched from Apple while Home Assistant starts. The refresh that the setup of the entries asks for, and the schedule, begin when the start is over; local presence does not wait. Idea of malmeloo/hass-FindMy#80. Not verified on the real installation. |
 | review G15 | The manifest carries a version of the fork's own (year.month.patch, currently `2026.12.5`), so that it can be told apart from the original integration (`v0.0.1`). |
-| — | Test suite (1,227 tests), CI for tests, hassfest and HACS validation, and a check that keeps version pins consistent. |
+| — | Test suite (1,235 tests), CI for tests, hassfest and HACS validation, and a check that keeps version pins consistent. |
 
 ## Partly done
 

@@ -33,7 +33,7 @@ import pytest
 import pytest_asyncio
 from findmy import FindMyAccessory
 from findmy.reports.reports import LocationReportsFetcher
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers import frame
 
 from custom_components.findmy.key_cache import CachedFindMyAccessory
@@ -284,6 +284,8 @@ async def hass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGenerato
     monkeypatch.setattr(frame, "report_usage", lambda *_args, **_kwargs: None)
     instance.config_entries = MagicMock()
     instance.config_entries.async_get_entry.return_value = None
+    # Nothing is fetched before the start is over.
+    instance.set_state(CoreState.running)
     yield instance
     # Also stops the worker thread the storage of a test started.
     await instance.async_stop(force=True)

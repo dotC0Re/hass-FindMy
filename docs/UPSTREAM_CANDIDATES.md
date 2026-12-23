@@ -11,7 +11,7 @@ releases, upstream `main` of hass-FindMy is at `b2e6785` (2026-10-03), the merge
 ## Recommendation (2026-12-23)
 
 Result of reading the diffs of every fork that is ahead of upstream, checked against our code. It
-orders the candidates below by what we should take; nothing is implemented. Effort: S under a day,
+orders the candidates below by what we should take; ranks marked "done" are implemented. Effort: S under a day,
 M a few days with tests. All forks are GPL-3.0 like this repo; name the author in the commit
 ("based on <fork>@<sha>") and rewrite instead of copying, since the code bases differ a lot.
 
@@ -21,7 +21,7 @@ M a few days with tests. All forks are GPL-3.0 like this repo; name the author i
 |---|---|---|---|
 | 1 | README "Setting up" (N2) | S, docs, **done 2026-12-23** | Our text says an account and a tracker are required, which the one real installation (four AirTags, no account) contradicts; it also lacks the restart after install and where to get keys. |
 | 2 | Presence only from chosen Bluetooth proxies (N9, `martinhoess@cef8364`, `2e8025c`) | M, **done 2026-12-23** (not yet verified on the real installation; the tracker is not gated) | Fits the evening presence check: a proxy outside the home must not count as present. Read in full. Our version has to gate `_mark_seen` for live and restored observations and make `_read_history` source-aware; additive option, no migration, no entity id changes. Tests for presence and options flow. Show the active sources somewhere, since an offline chosen proxy otherwise fails silently. |
-| 3 | First Apple fetch only after Home Assistant has started (N4 part 1, #80 `amiel-35@016f80a`) | S | `schedule_refresh` (`coordinator.py:181`) is a plain `call_later`. Do not defer the local candidate build (part 2): our derivation is paced and presence should recover early after a restart; measure on the real installation first. |
+| 3 | First Apple fetch only after Home Assistant has started (N4 part 1, #80 `amiel-35@016f80a`) | S, **done 2026-12-23** | `schedule_refresh` was a plain `call_later`, and the first entity could start the schedule within a second; both wait now. Do not defer the local candidate build (part 2): our derivation is paced and presence should recover early after a restart; measure on the real installation first. |
 | 4 | Distinct error for Apple refusing with 429 or 5xx (A7, idea of wanderdev0 `3c2b492`, `bcb0787`) | S | Today a refused 2FA submit ends as "2fa_invalid" and tells the user the code was wrong (`config_flow.py:1379`), and a refused GSA request is a generic protocol error. A small `UnhandledProtocolError` subclass with the status, raised from our `_gsa_request` and a 2FA override, and a form error "wait, do not retype". No automatic retry (wasted codes and devices), no Retry-After parsing (nobody saw Apple send it). |
 | 5 | Secondary-key alignment overshoot (N1, FindMy.py#275) | M | Same flaw in `SearchWindow.update_alignment` (`key_cache.py:1055`); a user reports two tags without a location for a week. Matters once an account fetches. Reimplement rather than wait if upstream stays silent. |
 | 6 | `localizedError` and `description` of the mobileme answer treated as a failure and shown (wanderdev0 `02d6d60`) | S | Our `_login_mobileme` reads only the status fields. Skip the terms-of-service flow of that fork: untested by its author. |
