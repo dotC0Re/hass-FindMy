@@ -1054,6 +1054,8 @@ _KNOWN_FIELDS = frozenset(
         "delegates",
         "service-data",
         "com.apple.mobileme",
+        "localizedError",
+        "description",
     }
 )
 
@@ -1165,9 +1167,26 @@ def _mobileme_failure(
     code = "missing" if status is None else "of the wrong type"
     if _is_int(status):
         code = str(status)
-    message = _one_line(primary.get("status-message")) or _one_line(secondary.get("status-message"))
+    said = _mobileme_says(primary, secondary)
     msg = f"com.apple.mobileme login failed with status {code}"
-    return UnhandledProtocolError(f"{msg}: {message}" if message else msg)
+    return UnhandledProtocolError(f"{msg}: {said}" if said else msg)
+
+
+def _mobileme_says(primary: Mapping[Any, Any], secondary: Mapping[Any, Any]) -> str:
+    """What Apple says about a refused MobileMe sign-in, or nothing if it does not say.
+
+    There are two places for it: the message next to a status, and ``localizedError``, a code
+    such as UNAUTHORIZED, with a ``description`` in words. The second one does not need a
+    status, so an answer may explain itself there only.
+    """
+    message = _one_line(primary.get("status-message")) or _one_line(secondary.get("status-message"))
+    for answer in (primary, secondary):
+        code = _one_line(answer.get("localizedError"))
+        description = _one_line(answer.get("description"))
+        if code:
+            explained = f"{code} ({description})" if description else code
+            return f"{message}; {explained}" if message else explained
+    return message
 
 
 class MacOSAppleAccount(AsyncAppleAccount):
@@ -1311,7 +1330,11 @@ class MacOSAppleAccount(AsyncAppleAccount):
         )
         if not response.ok:
             msg = f"Error response for MobileMe login: {response.status_code}"
-            raise UnhandledProtocolError(msg)
+            try:
+                said = _mobileme_says(_read_plist(response, _MOBILEME_STEP), {})
+            except UnhandledProtocolError:
+                said = ""  # an error page, not an answer
+            raise UnhandledProtocolError(f"{msg}: {said}" if said else msg)
         data = _read_plist(response, _MOBILEME_STEP)
         delegates_found = data.get("delegates")
         delegate_found = (
@@ -1330,8 +1353,9 @@ class MacOSAppleAccount(AsyncAppleAccount):
         # (`delegate or top-level`), which rejects a successful answer without a top-level
         # status; the earlier `delegate.get("status", top-level)` accepted a top-level failure
         # whenever the delegate said 0. Neither side may fail.
+        # An answer with a localizedError is a refusal as well, whatever the statuses say.
         top_status = data.get("status")
-        if top_status is not None and not _is_zero(top_status):
+        if data.get("localizedError") or (top_status is not None and not _is_zero(top_status)):
             # Apple may omit the delegates when the whole sign-in fails.
             delegates = data.get("delegates")
             delegate = delegates.get("com.apple.mobileme") if isinstance(delegates, dict) else None

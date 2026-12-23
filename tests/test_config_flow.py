@@ -550,6 +550,72 @@ async def test_a_refused_2fa_request_is_not_a_wrong_code(
     assert CODE not in caplog.text
 
 
+MOBILEME_REFUSAL = "com.apple.mobileme login failed with status 1: {} cannot sign in"
+
+
+@pytest.mark.asyncio
+async def test_refused_icloud_access_after_2fa_is_not_a_wrong_code(hass, accounts, caplog):
+    """Apple accepted the code: the login form says what Apple refused, not "wrong code"."""
+    flow, account = await _flow_at_2fa_request(hass, accounts)
+    await flow.async_step_acc_2fa_request({"method_id": "0"})
+
+    async def submit(_code):
+        account.login_state = LoginState.AUTHENTICATED
+        raise UnhandledProtocolError(MOBILEME_REFUSAL.format(EMAIL))
+
+    account.sms.submit.side_effect = submit
+
+    result = await flow.async_step_acc_2fa_submit({"code": CODE})
+
+    assert result["step_id"] == "acc_login"
+    assert result["errors"] == {"base": "mobileme_refused"}
+    shown = (result.get("description_placeholders") or {})["apple_message"]
+    assert "failed with status 1" in shown
+    assert "cannot sign in" in shown
+    assert "cannot sign in" in caplog.text
+    assert EMAIL not in shown
+    assert_not_logged(caplog, EMAIL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (MOBILEME_REFUSAL.format("It"), "mobileme_refused"),
+        ("Error response for MobileMe login: 401: UNAUTHORIZED", "mobileme_refused"),
+        ("Error response for MobileMe login: 503", "apple_refused"),
+    ],
+)
+async def test_refused_icloud_access_without_2fa(hass, accounts, text, expected):
+    _created, factory_state = accounts
+    factory_state["login_error"] = UnhandledProtocolError(text)
+
+    result = await make_flow(hass).async_step_acc_login(login_input())
+
+    assert result["step_id"] == "acc_login"
+    assert result["errors"] == {"base": expected}
+
+
+@pytest.mark.asyncio
+async def test_the_library_still_words_a_mobileme_refusal_as_expected():
+    anisette = MagicMock(client="client")
+    anisette.get_headers = AsyncMock(return_value={})
+    anisette.close = AsyncMock()
+    account = AsyncAppleAccount(anisette=anisette)
+    account._username = EMAIL
+    account._set_login_state(LoginState.AUTHENTICATED, {"adsid": "adsid", "idms_pet": "pet"})
+    body = plistlib.dumps({"status": 1, "status-message": "Account limit reached"})
+    account._http = MagicMock(
+        post=AsyncMock(return_value=HttpResponse(200, body)), close=AsyncMock()
+    )
+    try:
+        with pytest.raises(UnhandledProtocolError, match="Account limit reached") as error:
+            await account._login_mobileme()
+    finally:
+        await account.close()
+    assert config_flow._is_mobileme_refusal(error.value)
+
+
 @pytest.mark.parametrize(
     "error",
     [

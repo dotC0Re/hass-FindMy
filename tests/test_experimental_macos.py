@@ -1033,6 +1033,56 @@ async def test_mobileme_succeeds_only_if_delegate_and_answer_agree(top, delegate
         await account.close()
 
 
+@pytest.mark.parametrize(
+    ("extra", "delegates", "said"),
+    [
+        # No status at all: without the field this was "'delegates' is missing".
+        ({"localizedError": "UNAUTHORIZED"}, None, "status missing: UNAUTHORIZED"),
+        (
+            {"localizedError": "SOME_CODE", "description": "Accept\nthe terms", "status": 1},
+            None,
+            "status 1: SOME_CODE (Accept the terms)",
+        ),
+        (
+            {"localizedError": "SOME_CODE", "status": 1, "status-message": "No"},
+            None,
+            "status 1: No; SOME_CODE",
+        ),
+        # An answer that would pass otherwise.
+        ({"localizedError": "SOME_CODE", "dsid": "1"}, _DELEGATE, "status missing: SOME_CODE"),
+        # A description alone is not an error.
+        ({"description": "text", "status": 1}, None, "status 1"),
+    ],
+)
+async def test_mobileme_refusal_that_explains_itself_is_quoted(extra, delegates, said):
+    body = dict(extra)
+    if delegates is not None:
+        body["delegates"] = {"com.apple.mobileme": delegates}
+    account = _authenticated_account()
+    account._http.post = AsyncMock(return_value=_plist_reply(body))
+    try:
+        with pytest.raises(mac.UnhandledProtocolError) as error:
+            await account._login_mobileme()
+        assert account.login_state is LoginState.AUTHENTICATED
+    finally:
+        await account.close()
+    assert str(error.value) == f"com.apple.mobileme login failed with {said}"
+    assert config_flow._is_mobileme_refusal(error.value)
+
+
+async def test_mobileme_http_error_quotes_an_answer_of_apple():
+    reply = HttpResponse(401, plistlib.dumps({"localizedError": "UNAUTHORIZED", "other": "secret"}))
+    account = _authenticated_account()
+    account._http.post = AsyncMock(return_value=reply)
+    try:
+        with pytest.raises(mac.UnhandledProtocolError) as error:
+            await account._login_mobileme()
+    finally:
+        await account.close()
+    assert str(error.value) == "Error response for MobileMe login: 401: UNAUTHORIZED"
+    assert config_flow._is_mobileme_refusal(error.value)
+
+
 async def test_mobileme_failure_keeps_apples_message_on_one_short_line():
     # XML cannot carry most control characters; line breaks and Unicode separators it can.
     message = "Account\nlocked" + chr(0x2028) + "by\tApple\r\n" + "x" * 500

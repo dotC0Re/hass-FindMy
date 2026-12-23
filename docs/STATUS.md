@@ -3,7 +3,7 @@
 Where the refactoring stands. The finding IDs (S1, R1, …) come from the
 [code review](CODE_REVIEW.md) and the [refactoring strategy](REFACTORING_STRATEGY.md).
 
-Last updated: 2026-12-24, after the alignment fix for location reports under a secondary key.
+Last updated: 2026-12-24, after the error for a refused MobileMe sign-in and the fix for cancelled worker jobs.
 
 ## Done
 
@@ -67,8 +67,9 @@ Last updated: 2026-12-24, after the alignment fix for location reports under a s
 | — | The sign-in form tells a request that Apple did not process (HTTP 429 or 5xx) apart from a wrong code and from an unexpected answer (`apple_refused`), for both Anisette backends, and asks to wait. Nothing is repeated automatically. The status is read from the text of the library's errors, which a test checks against the pinned version. The default backend's MobileMe sign-in is not covered: the library does not look at the HTTP status there. Not seen against Apple. |
 | FindMy.py #275 | A location report under a secondary key no longer moves the alignment ahead of the accessory. Such a key is shared by two days of indices; the library aligns to the highest one, after which the accessory is not found until it catches up. A search window now gives the library one position per key, so it knows which range a report proves, and moves the alignment only as far as that range and the clock allow. Reproduced through the pinned library with the numbers of the upstream report (1823 instead of about 1723). Not covered: an alignment that is already ahead stays there, and a tag that uses a secondary key beyond the two the library derives per day (FindMy.py #273). Not verified against Apple. |
 | — | A job on the FindMy worker that is cancelled while the job before it blocks the worker's loop no longer starts. The cancellation was queued behind the start, so a cancelled fetch could still have reached Apple. Found through a test that failed about once in several hundred runs. |
+| — | A refusal of the last sign-in step (MobileMe, access to iCloud) has a form error of its own that quotes Apple (`mobileme_refused`). After a 2FA code it showed as a wrong code before. The experimental macOS backend also reads `localizedError` and `description`, treats an answer with a `localizedError` as refused, and quotes them from an HTTP error as well. The default backend only shows the status and `status-message` the library reads. Not seen against Apple. |
 | review G15 | The manifest carries a version of the fork's own (year.month.patch, currently `2026.12.6`), so that it can be told apart from the original integration (`v0.0.1`). |
-| — | Test suite (1,268 tests), CI for tests, hassfest and HACS validation, and a check that keeps version pins consistent. |
+| — | Test suite (1,280 tests), CI for tests, hassfest and HACS validation, and a check that keeps version pins consistent. |
 
 ## Partly done
 

@@ -301,6 +301,18 @@ def _refused_status(err: BaseException) -> int | None:
     return status if refused else None
 
 
+# The last step of the sign-in, which asks for access to iCloud (MobileMe). Both backends word
+# a refusal like this; what Apple says about it follows.
+_MOBILEME_FAILURE = re.compile(
+    r"com\.apple\.mobileme login failed with status |Error response for MobileMe login: "
+)
+
+
+def _is_mobileme_refusal(err: BaseException) -> bool:
+    """Whether Apple accepted the password and the code, but refused access to iCloud."""
+    return isinstance(err, UnhandledProtocolError) and bool(_MOBILEME_FAILURE.match(str(err)))
+
+
 def _is_flow_error(err: BaseException) -> bool:
     """Whether a failure is one the user can fix or retry, see ``_error_key``."""
     return (
@@ -404,6 +416,11 @@ def _error_key(  # noqa: PLR0911  # one return per kind of failure reads best as
     if refused is not None:
         _LOGGER.warning("Apple did not process the request during %s: HTTP %d", action, refused)
         return "apple_refused"
+    if _is_mobileme_refusal(err):
+        _LOGGER.warning(
+            "Apple refused access to iCloud during %s: %s", action, _rejection_reason(err, email)
+        )
+        return "mobileme_refused"
     _LOGGER.error("Unexpected response from Apple during %s", action, exc_info=err)
     return "protocol_error"
 
@@ -902,6 +919,8 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._rejection = _tame(str(err))
         elif (refused := _refused_status(err)) is not None:
             self._rejection = f"HTTP {refused}"
+        elif _is_mobileme_refusal(err):
+            self._rejection = _rejection_reason(err, self._login_email)
         else:
             self._rejection = _anisette_failure(err)
         return _error_key(err, action, remote_anisette=remote_anisette, email=self._login_email)
@@ -909,9 +928,9 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def _error_placeholders(self) -> dict[str, str]:
         """What the texts of the form errors refer to; needed by every form that shows one."""
         return {
-            # Used by the texts of the invalid_auth, apple_refused, anisette_failed and macos_*
-            # errors that quote what went wrong. For the macOS backend that is not always
-            # Apple's word.
+            # Used by the texts of the invalid_auth, apple_refused, mobileme_refused,
+            # anisette_failed and macos_* errors that quote what went wrong. For the macOS
+            # backend that is not always Apple's word.
             "apple_message": self._rejection or _NO_REJECTION_DETAILS,
             # Used by the text of the find_my_token_missing error.
             "issue_tracker_url": _ISSUE_TRACKER_URL,
@@ -1409,9 +1428,14 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         except Exception as err:
             if not _is_flow_error(err):
                 raise
-            if isinstance(err, UnhandledProtocolError) and _refused_status(err) is None:
-                # Apple answers a wrong code with an unexpected status code. One that means
-                # that Apple did not look at the code is told apart: see _refused_status.
+            if (
+                isinstance(err, UnhandledProtocolError)
+                and _refused_status(err) is None
+                and not _is_mobileme_refusal(err)
+            ):
+                # Apple answers a wrong code with an unexpected status code. Told apart from
+                # it: Apple did not look at the code (_refused_status), or accepted it and
+                # refused the step after it (_is_mobileme_refusal).
                 _LOGGER.warning("2FA code was rejected", exc_info=True)
                 error = "2fa_invalid"
             else:

@@ -91,6 +91,10 @@ If the form says that Apple did not process the request (HTTP 429 or 5xx), Apple
 request away without looking at it. Your password or code is probably fine: wait a while and try again
 then. The integration never repeats such a request by itself.
 
+If it says that Apple refused the access to iCloud, the password and the code were right and only the
+last step failed. The form quotes what Apple says about it. Others report this for Apple accounts that
+were never used on an Apple device.
+
 ## Integrated Anisette provider
 
 Without a remote Anisette server the integration emulates one, which needs a library bundle from
