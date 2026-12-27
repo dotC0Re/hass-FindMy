@@ -65,6 +65,7 @@ from custom_components.findmy.experimental_macos import (
     MacOSRequirementsError,
     MacOSStateError,
 )
+from custom_components.findmy.gsa import NamedAppleAccount
 
 from .offline import FakeDownload, install_network_guard, make_library_archive
 
@@ -222,7 +223,7 @@ def accounts(monkeypatch):
         factory_state[name] = mock
         return mock
 
-    monkeypatch.setattr(config_flow, "AsyncAppleAccount", factory)
+    monkeypatch.setattr(config_flow, "NamedAppleAccount", factory)
     monkeypatch.setattr(config_flow, "LocalAnisetteProvider", provider("LocalAnisetteProvider"))
     monkeypatch.setattr(config_flow, "RemoteAnisetteProvider", provider("RemoteAnisetteProvider"))
     return created, factory_state
@@ -1422,7 +1423,7 @@ def library(monkeypatch):
     ``restores`` (the arguments of ``from_json``) and ``instances``.
     """
 
-    class Account(AsyncAppleAccount):
+    class Account(NamedAppleAccount):
         events: list[tuple[str, str]] = []  # noqa: RUF012  # one class per test
         restores: list[dict] = []  # noqa: RUF012
         instances: list[AsyncAppleAccount] = []  # noqa: RUF012
@@ -1468,7 +1469,7 @@ def library(monkeypatch):
             _record(self.events, "close")
             await super().close()
 
-    monkeypatch.setattr(config_flow, "AsyncAppleAccount", Account)
+    monkeypatch.setattr(config_flow, "NamedAppleAccount", Account)
     return Account
 
 
@@ -1954,6 +1955,30 @@ async def test_what_apple_says_about_a_rejected_sign_in_is_logged_and_shown(hass
     assert result["errors"] == {"base": "cannot_connect"}
     placeholders = result.get("description_placeholders") or {}
     assert placeholders.get("apple_message") == "no details"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("said", "expected"),
+    [
+        ("Your account information was entered incorrectly. (-20970)", "account_not_checked"),
+        ("possible environment mismatch. (-29004)", "device_refused"),
+        ("Enter the correct password for this Apple Account. (-22406)", "invalid_auth"),
+        # Only the code Apple sent counts, not a number inside its text.
+        ("Something about (-20970) else", "invalid_auth"),
+    ],
+)
+async def test_a_rejection_that_is_not_about_the_password_says_so(hass, accounts, said, expected):
+    _created, factory_state = accounts
+    message = f"Email verification failed: {said}"
+    factory_state["login_error"] = InvalidCredentialsError(message)
+
+    result = await make_flow(hass).async_step_acc_login(login_input())
+
+    assert result["errors"] == {"base": expected}
+    assert (result.get("description_placeholders") or {})["apple_message"] == message
+    strings = json.loads((_COMPONENT / "translations" / "en.json").read_text(encoding="utf-8"))
+    assert "{apple_message}" in strings["config"]["error"][expected]
 
 
 def test_text_of_a_rejection_is_tamed_before_it_is_logged_or_shown():

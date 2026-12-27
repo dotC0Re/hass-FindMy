@@ -87,6 +87,13 @@ The default Android backend remains affected. The experimental macOS option belo
 provides an alternative that still needs live verification. Local Bluetooth tracking
 does not need an account and is not affected.
 
+Since 2026-12-25 Apple is also reported to reject every sign-in that does not name the app it comes
+from, with error -20970 ("Your account information was entered incorrectly"), before it checks the
+password. The integration names itself since version 2026.12.8. A mistyped e-mail address gets the
+same answer. After that many report error -29004: Apple turns away most newly made emulated devices,
+whatever the account. The form has a text of its own for both. The integration does not try one new
+device after the other, as some other tools do, because each one is registered with Apple.
+
 If the form says that Apple did not process the request (HTTP 429 or 5xx), Apple's server turned the
 request away without looking at it. Your password or code is probably fine: wait a while and try again
 then. The integration never repeats such a request by itself.

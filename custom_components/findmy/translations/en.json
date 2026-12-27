@@ -93,6 +93,8 @@
     },
     "error": {
       "invalid_auth": "Apple rejected the sign-in ({apple_message}). Check the e-mail address and the password. If both are right, do not keep trying: the reason is something else, and repeated attempts can get the account locked.",
+      "account_not_checked": "Apple rejected the sign-in before it checked the password ({apple_message}). Check the e-mail address for a typing error. If it is right, neither the password nor another attempt will help, and repeated attempts can get the account locked: Apple also gives this answer when it does not accept the way this integration signs in. Check for an update of the integration.",
+      "device_refused": "Apple turned away the emulated device this sign-in comes from ({apple_message}). The password was not checked and is probably fine. Others report that Apple refuses most new emulated devices since December 2026 and never accepts one it has refused. Do not keep trying: every new attempt can register another device with Apple.",
       "2fa_unavailable": "No available 2FA methods found. Please try another account",
       "2fa_invalid": "Error while validating 2FA code. Please try again",
       "invalid_dev": "Invalid device specified",

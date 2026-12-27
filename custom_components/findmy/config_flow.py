@@ -104,6 +104,7 @@ from .experimental_macos import (
     binary_path,
     uses_macos,
 )
+from .gsa import ACCOUNT_NOT_CHECKED, DEVICE_REFUSED, NamedAppleAccount, error_code
 from .redaction import REDACTED as _REDACTED
 from .redaction import credentials_are_recognised
 from .redaction import describe_error as _describe
@@ -371,7 +372,7 @@ def _tame(text: str) -> str:
     return text or _NO_REJECTION_DETAILS
 
 
-def _error_key(  # noqa: PLR0911  # one return per kind of failure reads best as a list
+def _error_key(  # noqa: C901, PLR0911  # one return per kind of failure reads best as a list
     err: Exception, action: str, *, remote_anisette: bool = False, email: str | None = None
 ) -> str:
     """Map an expected FindMy failure to a form error key and log it.
@@ -384,6 +385,12 @@ def _error_key(  # noqa: PLR0911  # one return per kind of failure reads best as
         _LOGGER.warning(
             "Apple rejected the sign-in during %s: %s", action, _rejection_reason(err, email)
         )
+        # Two rejections come before the password is checked, see gsa.py.
+        code = error_code(err)
+        if code == ACCOUNT_NOT_CHECKED:
+            return "account_not_checked"
+        if code == DEVICE_REFUSED:
+            return "device_refused"
         return "invalid_auth"
     if _is_missing_find_my_token(err):
         _LOGGER.warning("Apple did not return the Find My token during %s", action)
@@ -734,7 +741,7 @@ class _LoginSession:
             try:
                 # A copy per attempt: the library keeps the nested dicts it is given, and a
                 # second attempt after a wrong password must start from the same data.
-                return AsyncAppleAccount.from_json(
+                return NamedAppleAccount.from_json(
                     copy.deepcopy(identity), anisette_libs_path=libs_path
                 )
             except _IDENTITY_ERRORS as err:
@@ -748,7 +755,7 @@ class _LoginSession:
             anisette = LocalAnisetteProvider(libs_path=libs_path)
         else:
             anisette = RemoteAnisetteProvider(anisette_url)
-        return AsyncAppleAccount(anisette=anisette)
+        return NamedAppleAccount(anisette=anisette)
 
     async def async_login(  # noqa: PLR0913  # explicit provider selection
         self,
@@ -928,9 +935,9 @@ class InitialSetupConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def _error_placeholders(self) -> dict[str, str]:
         """What the texts of the form errors refer to; needed by every form that shows one."""
         return {
-            # Used by the texts of the invalid_auth, apple_refused, mobileme_refused,
-            # anisette_failed and macos_* errors that quote what went wrong. For the macOS
-            # backend that is not always Apple's word.
+            # Used by the texts of the invalid_auth, account_not_checked, device_refused,
+            # apple_refused, mobileme_refused, anisette_failed and macos_* errors that quote
+            # what went wrong. For the macOS backend that is not always Apple's word.
             "apple_message": self._rejection or _NO_REJECTION_DETAILS,
             # Used by the text of the find_my_token_missing error.
             "issue_tracker_url": _ISSUE_TRACKER_URL,

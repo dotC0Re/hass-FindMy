@@ -34,6 +34,7 @@ from custom_components.findmy import config_flow
 from custom_components.findmy import experimental_macos as mac
 from custom_components.findmy._vendor.anisette_macos import _session, macos
 from custom_components.findmy._vendor.anisette_macos._device import Device
+from custom_components.findmy.gsa import APP_HEADERS
 
 from .offline import install_network_guard
 
@@ -889,6 +890,7 @@ async def test_gsa_shares_provider_identity_and_normalizes_only_missing_2fa(au, 
     assert plistlib.loads(sent["data"])["Request"]["cpd"] == await provider.get_cpd()
     assert sent["headers"]["X-MMe-Client-Info"] == provider.client
     assert sent["headers"]["User-Agent"] == provider.user_agent
+    assert sent["headers"].items() >= APP_HEADERS.items()
     assert (account._uid, account._devid) == ("local-user", "device-uuid")
     await account.close()
 

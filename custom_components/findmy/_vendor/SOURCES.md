@@ -100,6 +100,8 @@ Beyond the pull request: `_gsa_request`, `_login_mobileme` and a thin override o
 `_gsa_authenticate` check Apple's answers and raise `UnhandledProtocolError` naming the step
 and the field; the MobileMe sign-in counts as successful only if the delegate's status is 0
 and the top-level status is 0 or absent (FindMy 0.10.2 takes the first non-zero of the two).
+`_gsa_request` also names the app (`X-Apple-Client-App-Name`, `X-Apple-I-Client-Bundle-Id`) and
+keeps Apple's error code in the message, see `../gsa.py`; the released library does neither.
 The locale sent to Apple is the host's only in the form language_REGION, otherwise `en_US`.
 `tests/test_macos_library_pin.py` pins the source of the replaced library methods, so that an
 upgrade of `findmy` forces a comparison.

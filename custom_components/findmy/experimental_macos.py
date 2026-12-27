@@ -42,6 +42,7 @@ from findmy import AccountStateMapping, AsyncAppleAccount, LoginState, Unhandled
 from findmy.reports.anisette import BaseAnisetteProvider
 
 from .const import DOMAIN
+from .gsa import APP_HEADERS, keep_error_code
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -1246,6 +1247,7 @@ class MacOSAppleAccount(AsyncAppleAccount):
                 "Accept": "*/*",
                 "User-Agent": provider.user_agent,
                 "X-MMe-Client-Info": self._anisette.client,
+                **APP_HEADERS,
             },
             data=plistlib.dumps(
                 {"Header": {"Version": "1.0.1"}, "Request": {"cpd": cpd, **parameters}}
@@ -1267,6 +1269,7 @@ class MacOSAppleAccount(AsyncAppleAccount):
             _code(status.get("hsc")),
             _field_names(result),
         )
+        keep_error_code(status)
         if operation == "complete" and status.get("hsc") == _2FA_REQUIRED and not status.get("au"):
             _LOGGER.debug("%s: normalising the two-factor signal (hsc %d)", step, _2FA_REQUIRED)
             status["au"] = "trustedDeviceSecondaryAuth"

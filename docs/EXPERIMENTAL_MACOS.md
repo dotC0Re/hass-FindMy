@@ -134,6 +134,10 @@ Two aids show where an attempt stopped:
   process (started, discarded, last exit status, the last frames of a crash). It contains
   no Apple ID, password, token, device identifier or saved state.
 
+- **Error -20970 or -29004:** Apple rejected the sign-in before it checked the password.
+  Both are reported by many projects since 2026-12-25, see "If Apple rejects the sign-in"
+  in the README. -29004 is about the emulated Mac; signing in again with the same one is
+  reported never to help, and a new one is reported to be refused most of the time.
 - **Missing/unsupported binary:** check the configuration path, read permissions
   and exact SHA-256. No Apple request has been made for this failure.
 - **Backend and remote URL selected together:** clear the remote URL or disable
